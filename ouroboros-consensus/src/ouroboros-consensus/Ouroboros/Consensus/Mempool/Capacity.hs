@@ -16,6 +16,7 @@ module Ouroboros.Consensus.Mempool.Capacity
   ( -- * Mempool capacity
     MempoolCapacityBytesOverride (..)
   , computeMempoolCapacity
+  , computeMempoolLaneCapacities
   , mkCapacityBytesOverride
 
     -- * Mempool Size
@@ -24,6 +25,7 @@ module Ouroboros.Consensus.Mempool.Capacity
 
 import Data.DerivingVia (InstantiatedAt (..))
 import Data.Measure (Measure)
+import qualified Data.Measure as Measure
 import Data.Semigroup (stimes)
 import Data.Word (Word32)
 import GHC.Generics
@@ -63,9 +65,44 @@ computeMempoolCapacity ::
   MempoolCapacityBytesOverride ->
   TxMeasure blk
 computeMempoolCapacity cfg st override =
+  computeMempoolCapacityFromTxMeasure (blockCapacityTxMeasure cfg st) override
+
+-- | Compute the capacity of the urgent and optimistic mempool lanes.
+--
+-- The urgent lane tracks transactions eligible for regular blocks; the
+-- optimistic lane tracks transactions eligible for Leios endorser blocks.
+computeMempoolLaneCapacities ::
+  LedgerSupportsMempool blk =>
+  LedgerConfig blk ->
+  TickedLedgerState blk mk ->
+  MempoolCapacityBytesOverride ->
+  (TxMeasure blk, TxMeasure blk)
+computeMempoolLaneCapacities cfg st override =
+  ( urgentCapacity
+  , optimisticCapacity
+  )
+ where
+  urgentCapacity =
+    computeMempoolCapacityFromTxMeasure
+      (blockCapacityTxMeasure cfg st)
+      override
+
+  optimisticCapacity =
+    case ebCapacityTxMeasure cfg st of
+      Nothing -> Measure.zero
+      Just ebCapacity ->
+        computeMempoolCapacityFromTxMeasure
+          ebCapacity
+          override
+
+computeMempoolCapacityFromTxMeasure ::
+  (Measure txMeasure, HasByteSize txMeasure) =>
+  txMeasure ->
+  MempoolCapacityBytesOverride ->
+  txMeasure
+computeMempoolCapacityFromTxMeasure oneBlock override =
   capacity
  where
-  oneBlock = blockCapacityTxMeasure cfg st
   ByteSize32 oneBlockBytes = txMeasureByteSize oneBlock
 
   blockCount = case override of

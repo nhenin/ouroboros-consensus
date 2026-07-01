@@ -213,6 +213,7 @@ library
     Ouroboros.Consensus.Mempool.Capacity
     Ouroboros.Consensus.Mempool.Impl.Common
     Ouroboros.Consensus.Mempool.Init
+    Ouroboros.Consensus.Mempool.Lanes
     Ouroboros.Consensus.Mempool.Query
     Ouroboros.Consensus.Mempool.TxSeq
     Ouroboros.Consensus.Mempool.Update
@@ -706,6 +707,7 @@ test-suite consensus-test
     Test.Consensus.Mempool
     Test.Consensus.Mempool.Fairness
     Test.Consensus.Mempool.Fairness.TestBlock
+    Test.Consensus.Mempool.Lanes
     Test.Consensus.Mempool.StateMachine
     Test.Consensus.Mempool.Util
     Test.Consensus.MiniProtocol.BlockFetch.Client
@@ -1134,7 +1136,6 @@ library diffusion
     fs-api,
     hashable,
     io-classes:{io-classes, si-timers, strict-stm},
-    measures,
     mtl,
     network-mux ^>=0.10,
     ouroboros-consensus:{ouroboros-consensus, protocol},

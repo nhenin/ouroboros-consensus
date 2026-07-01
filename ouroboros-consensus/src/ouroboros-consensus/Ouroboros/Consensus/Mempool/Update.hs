@@ -319,8 +319,8 @@ pureTryAddTx mpEnv cfg wti tx is values =
       st =
         applyMempoolDiffs
           values
-          (getTransactionKeySets tx)
-          (isLedgerState is)
+          txKeys
+          validationLedgerState
    in case runExcept $ txMeasure cfg st tx of
         Left err ->
           -- The transaction does not have a valid measure (eg its ExUnits is
@@ -356,7 +356,7 @@ pureTryAddTx mpEnv cfg wti tx is values =
           -- 'isCapacity' are much smaller than the modulus, and so this should
           -- never happen. Despite that, blocking until adding the transaction
           -- doesn't overflow seems like a reasonable way to handle this case.
-          | not $ currentSize Measure.<= currentSize `Measure.plus` MkTxMeasureWithDiffTime txsz Measure.zero ->
+          | not $ laneCurrentSize Measure.<= laneCurrentSize `Measure.plus` MkTxMeasureWithDiffTime txsz Measure.zero ->
               NotEnoughSpaceLeft
           -- We add the transaction if and only if it wouldn't overrun any component
           -- of the mempool capacity.
@@ -392,8 +392,8 @@ pureTryAddTx mpEnv cfg wti tx is values =
           -- never release the 'MVar'. In particular, we tacitly assume here that a
           -- tx that wouldn't even fit in an empty mempool would be rejected by
           -- 'txMeasure'.
-          | let MkTxMeasureWithDiffTime txssz _txsdifftime = currentSize
-          , not $ txssz `Measure.plus` txsz Measure.<= isCapacity is ->
+          | let MkTxMeasureWithDiffTime txssz _txsdifftime = laneCurrentSize
+          , not $ txssz `Measure.plus` txsz Measure.<= laneCapacity ->
               NotEnoughSpaceLeft
           | Just toCfg <- mbToCfg
           , let MkTxMeasureWithDiffTime _txssz txsdifftime = currentSize
@@ -424,6 +424,20 @@ pureTryAddTx mpEnv cfg wti tx is values =
                       )
  where
   currentSize = TxSeq.toSize (isTxs is)
+  lane = txInclusionLane tx
+  txKeys = getTransactionKeySets tx
+  laneTxs = mempoolLaneTxSeq lane (isMempoolLanes is)
+  laneCurrentSize = TxSeq.toSize laneTxs
+  laneCapacity = laneCapacityFor lane (isLaneCapacities is)
+  -- Cross-lane conflict policy (first-come; protect the already-admitted tx):
+  -- validate an urgent tx against the FULL mempool view — including admitted
+  -- optimistic (EB) txs — exactly like an optimistic one. So if its input is already
+  -- held by an admitted tx in either lane, the new urgent tx is REJECTED at admission,
+  -- instead of being admitted and evicting that optimistic tx later. These conflicts
+  -- are rare and must not become a way to evict already-admitted transactions. This is
+  -- deliberately stricter than the on-chain RB-before-EB order (an urgent tx that could
+  -- preempt on-chain is refused here to keep the mempool's admitted set stable).
+  validationLedgerState = isLedgerState is
 
 {-------------------------------------------------------------------------------
   Remove transactions

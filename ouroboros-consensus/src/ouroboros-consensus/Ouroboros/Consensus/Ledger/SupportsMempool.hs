@@ -27,6 +27,7 @@ module Ouroboros.Consensus.Ledger.SupportsMempool
   , ReapplyTxsResult (..)
   , TxCount (..)
   , TxId
+  , MempoolLane (..)
   , TxLimits (..)
   , TxMeasureMetrics (..)
   , Validated
@@ -62,6 +63,11 @@ import Ouroboros.Network.SizeInBytes as Network
 -- also other kinds of things such as update proposals, delegations, etc.
 type GenTx :: Type -> Type
 data family GenTx blk
+
+data MempoolLane
+  = UrgentLane
+  | OptimisticLane
+  deriving (Eq, Ord, Show)
 
 -- | Updating the ledger with a single transaction may result in a different
 -- error type as when updating it with a block
@@ -336,6 +342,12 @@ class
   -- | The size of the transaction from the perspective of diffusion layer
   txWireSize :: GenTx blk -> Network.SizeInBytes
 
+  -- | Which dynamic-pricing mempool lane this transaction belongs to.
+  --
+  -- Non-Dijkstra eras use a single effective lane.
+  txInclusionLane :: GenTx blk -> MempoolLane
+  txInclusionLane _ = UrgentLane
+
   -- | The various sizes (bytes, Plutus script ExUnits, etc) of a tx /when it's
   -- in a block/
   --
@@ -389,6 +401,15 @@ class
     TickedLedgerState blk mk ->
     Maybe (TxMeasure blk)
   ebCapacityTxMeasure _ _ = Nothing
+
+  -- | The published urgent and optimistic inclusion prices (lovelace per byte)
+  -- in the current ledger state, for forge-time observability. 'Nothing' for
+  -- eras without dynamic pricing.
+  forgePublishedPrices ::
+    LedgerConfig blk ->
+    TickedLedgerState blk mk ->
+    Maybe (Integer, Integer)
+  forgePublishedPrices _ _ = Nothing
 
 -- | We intentionally do not declare a 'Num' instance! We prefer @ByteSize32@
 -- to occur explicitly in the code where possible, for

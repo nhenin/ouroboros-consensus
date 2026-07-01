@@ -91,11 +91,16 @@ newLeiosDBSQLiteFromEnv tracer = do
 newLeiosDBSQLite :: Tracer IO TraceLeiosDb -> FilePath -> IO (LeiosDbHandle IO)
 newLeiosDBSQLite tracer dbPath = do
   notificationChan <- atomically newBroadcastTChan
+  -- Demo control surface: votes are withheld while the flag file exists. The
+  -- env var is read once here (it never changes), the file is checked per vote
+  -- so the demo can flip certification failure on and off at runtime.
+  withholdFlagFile <- lookupEnv "LEIOS_WITHHOLD_VOTES_FILE"
   pure $
     LeiosDbHandle
       { subscribeEbNotifications =
           atomically (dupTChan notificationChan)
-      , open = openSQLiteConnection tracer dbPath notificationChan
+      , open = openSQLiteConnection tracer dbPath notificationChan withholdFlagFile
+      , demoWithholdVotes = maybe (pure False) doesFileExist withholdFlagFile
       }
 
 -- * Connection management
@@ -104,8 +109,9 @@ openSQLiteConnection ::
   Tracer IO TraceLeiosDb ->
   FilePath ->
   StrictTChan IO LeiosEbNotification ->
+  Maybe FilePath ->
   IO (LeiosDbConnection IO)
-openSQLiteConnection tracer dbPath notificationChan = do
+openSQLiteConnection tracer dbPath notificationChan withholdFlagFile = do
   shouldInitSchema <- not <$> doesFileExist dbPath
   db <- open2 (fromString dbPath) [SQLOpenReadWrite, SQLOpenCreate] SQLVFSDefault
   traverse_ (dbExec db) $
@@ -132,7 +138,16 @@ openSQLiteConnection tracer dbPath notificationChan = do
       , leiosDbFilterMissingTxs = sqlFilterMissingTxs tracer db
       , leiosDbQueryFetchWork = sqlQueryFetchWork db
       , leiosDbQueryCompletedEbByPoint = sqlQueryCompletedEbByPoint db
-      , leiosDbQueryCertificateByPoint = return . Just . trustNoVerifyLeiosCertificate
+      , leiosDbQueryCertificateByPoint = \point -> do
+          -- Demo control surface: the prototype's certificate is a
+          -- trust-no-verify stub, so "quorum reached" is simulated right here:
+          -- while the withhold flag is raised the quorum is never reached and
+          -- no certificate exists; once it drops, certification resumes.
+          withheld <- maybe (pure False) doesFileExist withholdFlagFile
+          pure $
+            if withheld
+              then Nothing
+              else Just (trustNoVerifyLeiosCertificate point)
       }
 
 -- * Top-level implementations

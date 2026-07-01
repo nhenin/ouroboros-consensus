@@ -85,7 +85,19 @@ import qualified Cardano.Ledger.Conway.PParams as SL
 import qualified Cardano.Ledger.Conway.Rules as ConwayEra
 import qualified Cardano.Ledger.Conway.UTxO as SL
 import Cardano.Ledger.Dijkstra (ApplyTxError (DijkstraApplyTxError))
+import Cardano.Ledger.Dijkstra.TxBody (DijkstraEraTxBody (..))
+import Cardano.Ledger.Coin (unCoin)
+import Cardano.Ledger.DynamicPricing.InclusionStrategy (Inclusion (..))
+import Cardano.Ledger.DynamicPricing.Pricing (unInclusionPrice)
+import Cardano.Ledger.DynamicPricing.Repricing (optimisticBlockFactor)
+import Cardano.Ledger.DynamicPricing.State (currentPrice)
 import qualified Cardano.Ledger.Dijkstra.Rules as DijkstraEra
+import Cardano.Ledger.Shelley.LedgerState
+  ( esLStateL
+  , lsUTxOStateL
+  , nesEsL
+  , utxosPricingL
+  )
 import qualified Cardano.Ledger.Hashes as SL
 import Cardano.Ledger.Mary (ApplyTxError (MaryApplyTxError))
 import qualified Cardano.Ledger.Shelley.API as SL
@@ -326,16 +338,22 @@ reapplyShelleyTx ::
   TickedLedgerState (ShelleyBlock proto era) ValuesMK ->
   Except (ApplyTxErr (ShelleyBlock proto era)) (TickedLedgerState (ShelleyBlock proto era) ValuesMK)
 reapplyShelleyTx cfg slot vgtx st0 = do
+  -- Full re-validation (not SL.reapplyTx) so the dynamic-pricing quote is re-checked
+  -- against the new tip: an admitted tx whose bid the risen quote has now overtaken
+  -- fails U1 (BidBelowQuote) and is dropped, emitting Mempool.RemoveTxs. SL.reapplyTx
+  -- trusts the already-Validated tx and skips the predicate checks, so a price rise
+  -- would never evict it. (Prototype scope: this makes re-validation full for every
+  -- Shelley-based era; a production version would re-check only the moving quote.)
   let st1 = stowLedgerTables st0
       innerSt = tickedShelleyLedgerState st1
 
-  mempoolState' <-
-    liftEither $
-      SL.reapplyTx
-        (shelleyLedgerGlobals cfg)
-        (SL.mkMempoolEnv innerSt slot)
-        (SL.mkMempoolState innerSt)
-        vtx
+  (mempoolState', _revalidated) <-
+    applyShelleyBasedTx
+      (shelleyLedgerGlobals cfg)
+      (SL.mkMempoolEnv innerSt slot)
+      (SL.mkMempoolState innerSt)
+      DoNotIntervene
+      (SL.extractTx vtx)
 
   pure $
     unstowLedgerTables $
@@ -740,11 +758,19 @@ leiosEndorserBlockMeasure st =
     conway = blockCapacityConwayMeasure st
     alonzo = alonzoMeasure conway
     pparams = getPParams $ tickedShelleyLedgerState st
+    -- Keep the forge's optimistic EB byte capacity equal to the ledger's
+    -- optimistic byte budget ('optimisticBlockFactor' x the RB), clamped to the
+    -- Leios EB closure-size transport limit. Otherwise the forge over-fills the
+    -- EB and the ledger rejects it with OptimisticOverflowsBlock.
+    ByteSize32 rbMaxBytes = unIgnoringOverflow (byteSize alonzo)
+    ByteSize32 transportMaxBytes = Leios.leiosEBMaxClosureSize
+    ebMaxBytes =
+      ByteSize32 (min (fromIntegral optimisticBlockFactor * rbMaxBytes) transportMaxBytes)
    in
     DijkstraMeasure
       { conwayMeasure =
           conway
-            { alonzoMeasure = alonzo{byteSize = IgnoringOverflow Leios.leiosEBMaxClosureSize}
+            { alonzoMeasure = alonzo{byteSize = IgnoringOverflow ebMaxBytes}
             , refScriptsSize =
                 IgnoringOverflow $
                   ByteSize32 (pparams ^. SL.ppMaxRefScriptSizePerBlockG)
@@ -878,3 +904,13 @@ instance
   blockCapacityTxMeasure _cfg = blockCapacityDijkstraMeasure
   ebCapacityTxMeasure _cfg = Just . leiosEndorserBlockMeasure
   txWireSize (ShelleyTx _ tx) = wrapCBORinCBOROverhead (tx ^. wireSizeTxF)
+  txInclusionLane (ShelleyTx _ tx) =
+    case tx ^. bodyTxL . inclusionTxBodyL of
+      Urgent -> UrgentLane
+      Optimistic -> OptimisticLane
+  forgePublishedPrices _cfg st =
+    let pricing =
+          tickedShelleyLedgerState st
+            ^. nesEsL . esLStateL . lsUTxOStateL . utxosPricingL
+        quote strategy = unCoin (unInclusionPrice (currentPrice strategy pricing))
+     in Just (quote Urgent, quote Optimistic)

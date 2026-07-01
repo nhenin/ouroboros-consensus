@@ -1,0 +1,326 @@
+{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE NamedFieldPuns #-}
+
+-- | The dynamic-pricing mempool lanes and the rule that turns them into a block.
+--
+-- A transaction buys an inclusion strategy (urgent or optimistic) and is kept in
+-- the matching lane. This module owns the lane-level policy and nothing else: it
+-- intentionally knows nothing about ledger validation, UTxO-HD diffs, Dijkstra
+-- transactions, or the mempool's mutable state — those live in the infrastructure
+-- modules that drive it.
+--
+-- The one invariant everything here preserves: the logical ledger order is the
+-- whole urgent lane followed by the whole optimistic lane. An optimistic
+-- transaction is only ever applied after every urgent one.
+module Ouroboros.Consensus.Mempool.Lanes
+  ( -- * Lanes
+    MempoolLanes (..)
+  , emptyMempoolLanes
+  , appendMempoolLaneTx
+  , mempoolLaneTxSeq
+  , laneTickets
+  , orderedLaneTickets
+  , mempoolLanesFromTicketLane
+    -- * Lane capacities
+  , LaneCapacities (..)
+  , mkLaneCapacities
+  , laneCapacityFor
+  , totalLaneCapacity
+    -- * Forge selection
+  , ForgeSelection (..)
+  , selectForForge
+    -- * Forge lane summary
+  , LaneTxCount (..)
+  , ForgeLaneSummary (..)
+  , summariseForgeSelection
+  , renderForgeLaneSummary
+  , renderForgeQueueSummary
+  ) where
+
+import qualified Data.Foldable as Foldable
+import Data.List (sortOn)
+import Data.Measure (Measure)
+import qualified Data.Measure as Measure
+import GHC.Generics (Generic)
+import NoThunks.Class
+import Ouroboros.Consensus.Ledger.SupportsMempool (MempoolLane (..))
+import Ouroboros.Consensus.Mempool.TxSeq (TxSeq (..), TxTicket (..))
+import qualified Ouroboros.Consensus.Mempool.TxSeq as TxSeq
+
+{-------------------------------------------------------------------------------
+  Lanes
+-------------------------------------------------------------------------------}
+
+-- | The mempool transactions partitioned into the two dynamic-pricing lanes.
+--
+-- Each lane keeps its transactions in arrival (ticket) order.
+data MempoolLanes sz tx = MempoolLanes
+  { urgentLaneTxs :: !(TxSeq sz tx)
+  -- ^ Transactions that bought the urgent inclusion strategy.
+  , optimisticLaneTxs :: !(TxSeq sz tx)
+  -- ^ Transactions that bought the optimistic inclusion strategy.
+  }
+  deriving stock Generic
+  deriving anyclass NoThunks
+
+-- | Empty lanes.
+emptyMempoolLanes :: Measure sz => MempoolLanes sz tx
+emptyMempoolLanes =
+  MempoolLanes
+    { urgentLaneTxs = TxSeq.Empty
+    , optimisticLaneTxs = TxSeq.Empty
+    }
+
+-- | Append a transaction to the back of its lane, preserving arrival order.
+appendMempoolLaneTx ::
+  Measure sz =>
+  MempoolLane ->
+  TxTicket sz tx ->
+  MempoolLanes sz tx ->
+  MempoolLanes sz tx
+appendMempoolLaneTx lane txTicket mempoolLanes =
+  case lane of
+    UrgentLane ->
+      mempoolLanes{urgentLaneTxs = urgentLaneTxs mempoolLanes :> txTicket}
+    OptimisticLane ->
+      mempoolLanes{optimisticLaneTxs = optimisticLaneTxs mempoolLanes :> txTicket}
+
+-- | The transaction sequence of a single lane.
+mempoolLaneTxSeq ::
+  MempoolLane ->
+  MempoolLanes sz tx ->
+  TxSeq sz tx
+mempoolLaneTxSeq = \case
+  UrgentLane -> urgentLaneTxs
+  OptimisticLane -> optimisticLaneTxs
+
+-- | The tickets of a single lane, in arrival order.
+laneTickets ::
+  MempoolLane ->
+  MempoolLanes sz tx ->
+  [TxTicket sz tx]
+laneTickets lane =
+  TxSeq.toList . mempoolLaneTxSeq lane
+
+-- | All tickets in arrival (ticket-number) order, regardless of lane.
+--
+-- This is the mempool's externally visible order; the lane split is an internal
+-- detail that callers reading the whole mempool should not observe.
+orderedLaneTickets ::
+  MempoolLanes sz tx ->
+  [TxTicket sz tx]
+orderedLaneTickets MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
+  sortOn txTicketNo $
+    TxSeq.toList urgentLaneTxs <> TxSeq.toList optimisticLaneTxs
+
+-- | Rebuild the lanes from a flat ticket list, classifying each ticket with the
+-- given function. Used when revalidating the mempool against a new tip.
+mempoolLanesFromTicketLane ::
+  Measure sz =>
+  (TxTicket sz tx -> MempoolLane) ->
+  [TxTicket sz tx] ->
+  MempoolLanes sz tx
+mempoolLanesFromTicketLane txTicketLane =
+  Foldable.foldl'
+    (\lanes txTicket -> appendMempoolLaneTx (txTicketLane txTicket) txTicket lanes)
+    emptyMempoolLanes
+
+{-------------------------------------------------------------------------------
+  Lane capacities
+-------------------------------------------------------------------------------}
+
+-- | The admission capacity of each lane.
+--
+-- The lanes are sized independently so they can be tuned separately (v1 uses
+-- @urgent = 2 * RB@ and @optimistic = 2 * EB@).
+data LaneCapacities txMeasure = LaneCapacities
+  { urgentLaneCapacity :: !txMeasure
+  -- ^ Capacity admitted into the urgent lane.
+  , optimisticLaneCapacity :: !txMeasure
+  -- ^ Capacity admitted into the optimistic lane.
+  }
+  deriving stock Generic
+  deriving anyclass NoThunks
+
+-- | Build 'LaneCapacities' from an @(urgent, optimistic)@ pair.
+mkLaneCapacities :: (txMeasure, txMeasure) -> LaneCapacities txMeasure
+mkLaneCapacities (urgentLaneCapacity, optimisticLaneCapacity) =
+  LaneCapacities{urgentLaneCapacity, optimisticLaneCapacity}
+
+-- | The admission capacity of a single lane.
+laneCapacityFor ::
+  MempoolLane ->
+  LaneCapacities txMeasure ->
+  txMeasure
+laneCapacityFor = \case
+  UrgentLane -> urgentLaneCapacity
+  OptimisticLane -> optimisticLaneCapacity
+
+-- | The combined capacity of both lanes.
+totalLaneCapacity ::
+  Measure txMeasure =>
+  LaneCapacities txMeasure ->
+  txMeasure
+totalLaneCapacity LaneCapacities{urgentLaneCapacity, optimisticLaneCapacity} =
+  urgentLaneCapacity `Measure.plus` optimisticLaneCapacity
+
+{-------------------------------------------------------------------------------
+  Forge selection
+-------------------------------------------------------------------------------}
+
+-- | The transactions a forge picks for the next block, already split by
+-- transport.
+--
+-- This is the one place the dynamic-pricing lanes (urgent / optimistic) meet the
+-- linear-Leios transport (regular block / endorser block).
+data ForgeSelection sz tx = ForgeSelection
+  { forgeRegularBlockTxs :: ![TxTicket sz tx]
+  -- ^ Transactions for the regular block (urgent only).
+  , forgeEndorserBlockTxs :: ![TxTicket sz tx]
+  -- ^ Transactions for the endorser block (optimistic only).
+  , forgeRegularBlockSize :: !sz
+  -- ^ Size consumed by 'forgeRegularBlockTxs'.
+  , forgeUrgentWaiting :: !Int
+  -- ^ Transactions waiting in the urgent lane at forge time (the whole lane,
+  -- before the regular-block size limit is applied) — the lane's queue depth.
+  , forgeOptimisticWaiting :: !Int
+  -- ^ Transactions waiting in the optimistic lane at forge time — its queue depth.
+  }
+
+-- | Pick the transactions for the next block from the lanes, following the
+-- dynamic-pricing forge policy — each lane maps to exactly one block:
+--
+--   * the regular block takes the urgent lane only (urgent is RB-only), up to
+--     the RB size limit;
+--   * the endorser block, when the era provides one (@mayEbLimit@), takes the
+--     optimistic lane, up to the EB size limit.
+--
+-- The two blocks are disjoint by construction: an optimistic transaction never
+-- lands in the regular block, so it is always applied after every urgent one (on
+-- linear-Leios the endorser block applies later, at certification). Without an
+-- endorser block the optimistic lane is simply not forged this round.
+selectForForge ::
+  Measure sz =>
+  -- | Regular-block size limit.
+  sz ->
+  -- | Endorser-block size limit, when the era has one.
+  Maybe sz ->
+  MempoolLanes sz tx ->
+  ForgeSelection sz tx
+selectForForge rbLimit mayEbLimit MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
+  ForgeSelection
+    { forgeRegularBlockTxs = urgentRbTickets
+    , forgeEndorserBlockTxs = optimisticEbTickets
+    , forgeRegularBlockSize = urgentRbSize
+    , forgeUrgentWaiting = length urgentWaiting
+    , forgeOptimisticWaiting = length optimisticWaiting
+    }
+ where
+  urgentWaiting = TxSeq.toList urgentLaneTxs
+  optimisticWaiting = TxSeq.toList optimisticLaneTxs
+
+  (urgentRbTickets, _urgentRest, urgentRbSize) =
+    takeTicketsWithin rbLimit Measure.zero urgentWaiting
+
+  optimisticEbTickets =
+    case mayEbLimit of
+      Nothing -> []
+      Just ebLimit ->
+        let (taken, _rest, _ebSize) =
+              takeTicketsWithin ebLimit Measure.zero optimisticWaiting
+         in taken
+
+-- | Take the longest ticket prefix whose cumulative size, starting from @start@,
+-- stays within @limit@. Returns the taken prefix, the remaining tickets, and the
+-- size consumed (including @start@).
+takeTicketsWithin ::
+  Measure sz =>
+  -- | Size limit.
+  sz ->
+  -- | Size already consumed before this prefix.
+  sz ->
+  [TxTicket sz tx] ->
+  ([TxTicket sz tx], [TxTicket sz tx], sz)
+takeTicketsWithin limit start =
+  go start []
+ where
+  go acc selectedTickets = \case
+    [] ->
+      (reverse selectedTickets, [], acc)
+    txTicket : txTickets
+      | let acc' = acc `Measure.plus` txTicketSize txTicket
+      , acc' Measure.<= limit ->
+          go acc' (txTicket : selectedTickets) txTickets
+      | otherwise ->
+          (reverse selectedTickets, txTicket : txTickets, acc)
+
+{-------------------------------------------------------------------------------
+  Forge lane summary
+-------------------------------------------------------------------------------}
+
+-- | A transaction count within one lane of one block.
+newtype LaneTxCount = LaneTxCount {unLaneTxCount :: Int}
+  deriving stock (Eq, Ord, Show, Generic)
+  deriving anyclass NoThunks
+
+-- | The by-lane composition of a forged block pair, for observability.
+--
+-- 'selectForForge' maps each lane to one block; this reports the result so an
+-- operator can see the policy at work: urgent fills the regular block, optimistic
+-- fills the endorser block.
+--
+-- It is derived on demand, never stored: the mempool keeps no lane summary.
+data ForgeLaneSummary = ForgeLaneSummary
+  { urgentInRegularBlock :: !LaneTxCount
+  -- ^ Urgent txs in the regular block (the regular block is urgent-only).
+  , optimisticInEndorserBlock :: !LaneTxCount
+  -- ^ Optimistic txs carried by the endorser block.
+  , urgentWaiting :: !LaneTxCount
+  -- ^ Urgent txs still waiting in the lane at forge time (the queue depth).
+  , optimisticWaiting :: !LaneTxCount
+  -- ^ Optimistic txs still waiting in the lane at forge time (the queue depth).
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
+
+-- | Summarise a forge selection by lane.
+--
+-- Both blocks are single-lane by policy (regular = urgent, endorser =
+-- optimistic), so each forged count is just that block's size — no classifier
+-- needed. The waiting counts are the whole lane at forge time (queue depth).
+summariseForgeSelection ::
+  ForgeSelection sz tx ->
+  ForgeLaneSummary
+summariseForgeSelection
+  ForgeSelection
+    { forgeRegularBlockTxs
+    , forgeEndorserBlockTxs
+    , forgeUrgentWaiting
+    , forgeOptimisticWaiting
+    } =
+    ForgeLaneSummary
+      { urgentInRegularBlock = LaneTxCount (length forgeRegularBlockTxs)
+      , optimisticInEndorserBlock = LaneTxCount (length forgeEndorserBlockTxs)
+      , urgentWaiting = LaneTxCount forgeUrgentWaiting
+      , optimisticWaiting = LaneTxCount forgeOptimisticWaiting
+      }
+
+-- | A compact one-line rendering of a 'ForgeLaneSummary' for trace output.
+renderForgeLaneSummary :: ForgeLaneSummary -> String
+renderForgeLaneSummary summary =
+  "forge lanes: RB urgent="
+    <> show (unLaneTxCount (urgentInRegularBlock summary))
+    <> ", EB optimistic="
+    <> show (unLaneTxCount (optimisticInEndorserBlock summary))
+
+-- | A compact one-line rendering of the per-lane queue depth at forge time.
+renderForgeQueueSummary :: ForgeLaneSummary -> String
+renderForgeQueueSummary summary =
+  "forge queue: urgent="
+    <> show (unLaneTxCount (urgentWaiting summary))
+    <> ", optimistic="
+    <> show (unLaneTxCount (optimisticWaiting summary))

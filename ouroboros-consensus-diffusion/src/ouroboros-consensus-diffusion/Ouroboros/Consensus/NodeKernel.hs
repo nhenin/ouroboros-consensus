@@ -58,7 +58,6 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
-import qualified Data.Measure
 import Data.Proxy
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -99,6 +98,10 @@ import Ouroboros.Consensus.Ledger.SupportsPeerSelection
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils (forgetLedgerTables)
 import Ouroboros.Consensus.Mempool
+import Ouroboros.Consensus.Mempool.Lanes
+  ( renderForgeLaneSummary
+  , renderForgeQueueSummary
+  )
 import qualified Ouroboros.Consensus.MiniProtocol.BlockFetch.ClientInterface as BlockFetchClientInterface
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Client
   ( ChainSyncClientHandle (..)
@@ -1018,12 +1021,7 @@ forkBlockForging IS{..} (MkBlockForging blockForgingM) =
 
           let rbCap = blockCapacityTxMeasure (configLedger cfg) tickedLedgerState
               mayEbCap = ebCapacityTxMeasure (configLedger cfg) tickedLedgerState
-              (rbTxs, txssz) = snapshotTake mempoolSnapshot rbCap
-              ebTxs = case mayEbCap of
-                Nothing -> []
-                Just ebCap ->
-                  let (allTxs, _) = snapshotTake mempoolSnapshot (Data.Measure.plus rbCap ebCap)
-                   in drop (length rbTxs) allTxs
+              (rbTxs, ebTxs, txssz, laneSummary) = snapshotTakeForForge mempoolSnapshot rbCap mayEbCap
           -- NB respect the capacity of the ledger state we're extending,
           -- which is /not/ 'snapshotLedgerState'
 
@@ -1033,6 +1031,25 @@ forkBlockForging IS{..} (MkBlockForging blockForgingM) =
           _ <- evaluate mempoolHash
 
           trace blockForging $ TraceForgingMempoolSnapshot currentSlot bcPrevPoint mempoolHash mempoolSlotNo
+
+          lift $
+            traceWith (leiosKernelTracer tracers) $
+              MkTraceLeiosKernel (renderForgeLaneSummary laneSummary)
+
+          lift $
+            traceWith (leiosKernelTracer tracers) $
+              MkTraceLeiosKernel (renderForgeQueueSummary laneSummary)
+
+          case forgePublishedPrices (configLedger cfg) tickedLedgerState of
+            Nothing -> pure ()
+            Just (urgentQuote, optimisticQuote) ->
+              lift $
+                traceWith (leiosKernelTracer tracers) $
+                  MkTraceLeiosKernel $
+                    "forge prices: urgent="
+                      <> show urgentQuote
+                      <> ", optimistic="
+                      <> show optimisticQuote
 
           pure
             ( rbTxs

@@ -338,6 +338,12 @@ instance CanHardFork xs => TxLimits (HardForkBlock xs) where
             . hcmap proxySingle (K . txWireSize)
             $ tx'
 
+  txInclusionLane =
+    hcollapse
+      . hcmap proxySingle (K . txInclusionLane)
+      . getOneEraGenTx
+      . getHardForkGenTx
+
   blockCapacityTxMeasure
     HardForkLedgerConfig{..}
     (TickedHardForkLedgerState transition hardForkState) =
@@ -434,6 +440,31 @@ instance CanHardFork xs => TxLimits (HardForkBlock xs) where
             <$> ebCapacityTxMeasure
               (completeLedgerConfig' ei pcfg)
               (getFlipTickedLedgerState st')
+
+  forgePublishedPrices
+    HardForkLedgerConfig{..}
+    (TickedHardForkLedgerState transition hardForkState) =
+      hcollapse $
+        hcizipWith proxySingle aux pcfgs hardForkState
+     where
+      pcfgs = getPerEraLedgerConfig hardForkLedgerConfigPerEra
+      ei =
+        State.epochInfoPrecomputedTransitionInfo
+          hardForkLedgerConfigShape
+          transition
+          hardForkState
+
+      aux ::
+        SingleEraBlock blk =>
+        Index xs blk ->
+        WrapPartialLedgerConfig blk ->
+        FlipTickedLedgerState mk blk ->
+        K (Maybe (Integer, Integer)) blk
+      aux _idx pcfg st' =
+        K $
+          forgePublishedPrices
+            (completeLedgerConfig' ei pcfg)
+            (getFlipTickedLedgerState st')
 
 -- | A private type used only to clarify the parameterization of 'applyHelper'
 data ApplyHelperMode :: (Type -> Type) -> Type where

@@ -58,6 +58,7 @@ import Ouroboros.Consensus.Block (ChainHash, Point, SlotNo)
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import qualified Ouroboros.Consensus.Mempool.Capacity as Cap
+import Ouroboros.Consensus.Mempool.Lanes (ForgeLaneSummary)
 import Ouroboros.Consensus.Mempool.TxSeq (TicketNo, zeroTicketNo)
 import Ouroboros.Consensus.Util.IOLike
 import Ouroboros.Network.Protocol.TxSubmission2.Type (SizeInBytes)
@@ -440,8 +441,20 @@ data MempoolSnapshot blk = MempoolSnapshot
   -- along with their ticket number, which are associated with a ticket
   -- number greater than the one provided.
   , snapshotTake :: TxMeasure blk -> ([Validated (GenTx blk)], TxMeasureWithDiffTime blk)
-  -- ^ Get the greatest prefix (oldest to newest) that respects the given
-  -- block capacity, and the prefix's total size.
+  -- ^ Select transactions that respect the given block capacity, and return
+  -- the selection's total size.
+  , snapshotTakeForForge ::
+      TxMeasure blk ->
+      Maybe (TxMeasure blk) ->
+      ( [Validated (GenTx blk)]
+      , [Validated (GenTx blk)]
+      , TxMeasureWithDiffTime blk
+      , ForgeLaneSummary
+      )
+  -- ^ Select transactions for a regular block and, when supported, a Leios
+  -- endorser block. The regular block selection is urgent-first; the endorser
+  -- block selection is optimistic-only. The 'ForgeLaneSummary' reports the
+  -- by-lane composition of the selection, for observability.
   , snapshotLookupTx :: TicketNo -> Maybe (Validated (GenTx blk))
   -- ^ Get a specific transaction from the mempool snapshot by its ticket
   -- number, if it exists.

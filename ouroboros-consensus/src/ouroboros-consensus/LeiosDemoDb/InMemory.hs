@@ -122,6 +122,7 @@ newLeiosDBInMemoryWith stateVar = do
               , leiosDbQueryCompletedEbByPoint = imQueryCompletedEbByPoint stateVar
               , leiosDbQueryCertificateByPoint = return . Just . trustNoVerifyLeiosCertificate
               }
+      , demoWithholdVotes = pure False
       }
 
 -- * Top-level implementations

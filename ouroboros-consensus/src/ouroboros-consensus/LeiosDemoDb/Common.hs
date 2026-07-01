@@ -38,6 +38,12 @@ data LeiosDbHandle m = LeiosDbHandle
   -- TODO: make return type more descriptive (e.g. Subscription { getNext :: STM m LeiosEbNotification })
   , open :: m (LeiosDbConnection m)
   -- ^ Open a new connection to the LeiosDb.
+  , demoWithholdVotes :: m Bool
+  -- ^ Demo control surface: when 'True', this node withholds its Leios vote for
+  -- newly acquired EBs, so their certification quorum is never reached. The
+  -- live demo flips this at runtime (SQLite backend: a flag file named by
+  -- @LEIOS_WITHHOLD_VOTES_FILE@) to show what an uncertified EB does to the
+  -- optimistic lane. Always 'False' outside the demo.
   }
 
 data LeiosEbNotification

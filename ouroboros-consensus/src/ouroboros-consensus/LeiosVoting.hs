@@ -61,16 +61,24 @@ runLeiosVoting tracer chainDB leiosDB voteState = \case
       case getLeiosCommittee ls >>= getVoterId vk of
         Nothing -> pure ()
         Just voterId -> do
-          -- TODO: validate EB closures against selected chain
-          let vote = signVote voterId point
-          -- NOTE: Self-validation of vote could be skipped, but useful for
-          -- determining and tracing the weight.
-          addVote vote >>= \case
-            Added weight -> do
-              traceWith tracer TraceLeiosVoted{vote, weight}
-              traceWith tracer TraceLeiosVoteAcquired{vote}
-            err ->
-              error $ "runLeiosVoting: unexpected error on addVote: " <> show err
+          -- Demo control: withhold the vote while the demo flag is raised, so
+          -- the EB never reaches its certification quorum.
+          withheld <- demoWithholdVotes leiosDB
+          if withheld
+            then
+              traceWith tracer $
+                MkTraceLeiosKernel "runLeiosVoting: vote withheld (demo flag raised)"
+            else do
+              -- TODO: validate EB closures against selected chain
+              let vote = signVote voterId point
+              -- NOTE: Self-validation of vote could be skipped, but useful for
+              -- determining and tracing the weight.
+              addVote vote >>= \case
+                Added weight -> do
+                  traceWith tracer TraceLeiosVoted{vote, weight}
+                  traceWith tracer TraceLeiosVoteAcquired{vote}
+                err ->
+                  error $ "runLeiosVoting: unexpected error on addVote: " <> show err
  where
   getCurrentLedgerState =
     atomically $ ledgerState <$> ChainDB.getCurrentLedger chainDB

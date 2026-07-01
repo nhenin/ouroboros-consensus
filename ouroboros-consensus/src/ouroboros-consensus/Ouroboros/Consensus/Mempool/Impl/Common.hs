@@ -15,6 +15,10 @@
 module Ouroboros.Consensus.Mempool.Impl.Common
   ( -- * Internal state
     InternalState (..)
+  , LaneCapacities (..)
+  , MempoolLanes (..)
+  , laneCapacityFor
+  , mempoolLaneTxSeq
   , ValidatedTxWithDiffs (..)
   , isMempoolSize
 
@@ -67,6 +71,7 @@ import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.Tables.Utils
 import Ouroboros.Consensus.Mempool.API
 import Ouroboros.Consensus.Mempool.Capacity
+import Ouroboros.Consensus.Mempool.Lanes
 import Ouroboros.Consensus.Mempool.TxSeq (TxSeq (..), TxTicket (..))
 import qualified Ouroboros.Consensus.Mempool.TxSeq as TxSeq
 import Ouroboros.Consensus.Storage.ChainDB (ChainDB)
@@ -104,6 +109,8 @@ deriving instance
 data InternalState blk = IS
   { isTxs :: !(TxSeq (TxMeasureWithDiffTime blk) (ValidatedTxWithDiffs blk))
   -- ^ Transactions currently in the mempool
+  , isMempoolLanes :: !(MempoolLanes (TxMeasureWithDiffTime blk) (ValidatedTxWithDiffs blk))
+  -- ^ Domain view of transactions split by inclusion lane.
   --
   -- NOTE: the total size of the transactions in 'isTxs' may exceed the
   -- current capacity ('isCapacity'). When the capacity computed from the
@@ -134,12 +141,16 @@ data InternalState blk = IS
   --
   -- INVARIANT: 'isTxValues' should be equal to @getForkerAtTarget ... 'isLedgerState' >>= \f -> forkerReadTables f isTxKeys@
   , isLedgerState :: !(TickedLedgerState blk DiffMK)
-  -- ^ The cached ledger state after applying the transactions in the
-  -- Mempool against the chain's ledger state. New transactions will be
-  -- validated against this ledger.
+  -- ^ The cached ledger state after applying the urgent lane and then the
+  -- optimistic lane against the chain's ledger state. New optimistic
+  -- transactions will be validated against this ledger.
+  , isUrgentLedgerState :: !(TickedLedgerState blk DiffMK)
+  -- ^ The cached ledger state after applying only the urgent lane. New urgent
+  -- transactions will be validated against this ledger.
   --
   -- INVARIANT: 'isLedgerState' is the ledger resulting from applying the
-  -- transactions in 'isTxs' against the ledger identified 'isTip' as tip.
+  -- transactions in 'isMempoolLanes' against the ledger
+  -- identified 'isTip' as tip.
   , isTip :: !(Point blk)
   -- ^ The tip of the chain that 'isTxs' was validated against
   , isSlotNo :: !SlotNo
@@ -155,9 +166,10 @@ data InternalState blk = IS
   --
   -- See 'vrLastTicketNo' for more information.
   , isCapacity :: !(TxMeasure blk)
-  -- ^ Current maximum capacity of the Mempool. Result of
-  -- 'computeMempoolCapacity' using the current chain's
-  -- 'TickedLedgerState'.
+  -- ^ Current maximum capacity of the Mempool: urgent capacity plus
+  -- optimistic capacity.
+  , isLaneCapacities :: !(LaneCapacities (TxMeasure blk))
+  -- ^ Current maximum capacities of the domain lanes.
   --
   -- NOTE: this does not correspond to 'isLedgerState', which is the
   -- 'TickedLedgerState' /after/ applying the transactions in the Mempool.
@@ -204,15 +216,22 @@ initInternalState ::
 initInternalState capacityOverride lastTicketNo cfg slot st =
   IS
     { isTxs = TxSeq.Empty
+    , isMempoolLanes = emptyMempoolLanes
     , isTxIds = Set.empty
     , isTxKeys = emptyLedgerTables
     , isTxValues = emptyLedgerTables
     , isLedgerState = st
+    , isUrgentLedgerState = st
     , isTip = castPoint $ getTip st
     , isSlotNo = slot
     , isLastTicketNo = lastTicketNo
-    , isCapacity = computeMempoolCapacity cfg st capacityOverride
+    , isCapacity = totalLaneCapacity laneCapacities
+    , isLaneCapacities = laneCapacities
     }
+ where
+  laneCapacities =
+    mkLaneCapacities $
+      computeMempoolLaneCapacities cfg st capacityOverride
 
 {-------------------------------------------------------------------------------
   Ledger Interface
@@ -341,9 +360,89 @@ tickLedgerState cfg (ForgeInUnknownSlot st) =
   Validation
 -------------------------------------------------------------------------------}
 
+type MempoolTxTicket blk =
+  TxTicket (TxMeasureWithDiffTime blk) (ValidatedTxWithDiffs blk)
+
+mempoolTxTicketKeySets ::
+  LedgerSupportsMempool blk =>
+  MempoolTxTicket blk ->
+  LedgerTables (LedgerState blk) KeysMK
+mempoolTxTicketKeySets =
+  getTransactionKeySets
+    . txForgetValidated
+    . validatedTx
+    . txTicketTx
+
+mempoolTxTicketId ::
+  (LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
+  MempoolTxTicket blk ->
+  GenTxId blk
+mempoolTxTicketId =
+  txId
+    . txForgetValidated
+    . validatedTx
+    . txTicketTx
+
+mempoolTxTicketsDiffs ::
+  Ord (TxIn (TickedLedgerState blk)) =>
+  [MempoolTxTicket blk] ->
+  LedgerTables (TickedLedgerState blk) DiffMK
+mempoolTxTicketsDiffs =
+  LedgerTables
+    . Foldable.foldl' rawPrependDiffs (DiffMK mempty)
+    . map (getLedgerTables . validatedTxDiffs . txTicketTx)
+
+txTicketLane ::
+  LedgerSupportsMempool blk =>
+  MempoolTxTicket blk ->
+  MempoolLane
+txTicketLane =
+  txInclusionLane
+    . txForgetValidated
+    . validatedTx
+    . txTicketTx
+
+mempoolLanesFromTickets ::
+  LedgerSupportsMempool blk =>
+  [MempoolTxTicket blk] ->
+  MempoolLanes (TxMeasureWithDiffTime blk) (ValidatedTxWithDiffs blk)
+mempoolLanesFromTickets =
+  mempoolLanesFromTicketLane txTicketLane
+
+mkMempoolTxTicket ::
+  Validated (GenTx blk) ->
+  LedgerTables (TickedLedgerState blk) DiffMK ->
+  TicketNo ->
+  TxMeasureWithDiffTime blk ->
+  MempoolTxTicket blk
+mkMempoolTxTicket vtx txDiffs =
+  TxTicket (ValidatedTxWithDiffs vtx txDiffs)
+
+wrapMempoolTxTicket ::
+  MempoolTxTicket blk ->
+  ( Validated (GenTx blk)
+  , LedgerTables (TickedLedgerState blk) DiffMK
+  , (TicketNo, TxMeasureWithDiffTime blk)
+  )
+wrapMempoolTxTicket (TxTicket (ValidatedTxWithDiffs tx df) tk tz) =
+  (tx, df, (tk, tz))
+
+unwrapMempoolTxTicket ::
+  ( Validated (GenTx blk)
+  , LedgerTables (TickedLedgerState blk) DiffMK
+  , (TicketNo, TxMeasureWithDiffTime blk)
+  ) ->
+  MempoolTxTicket blk
+unwrapMempoolTxTicket (tx, df, (tk, tz)) =
+  mkMempoolTxTicket tx df tk tz
+
+fst3 :: (a, b, c) -> a
+fst3 (x, _, _) = x
+
 -- | Extend 'InternalState' with a new transaction (one which we have not
 -- previously validated) that may or may not be valid in this ledger state.
 validateNewTransaction ::
+  forall blk.
   (LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
   LedgerConfig blk ->
   WhetherToIntervene ->
@@ -364,34 +463,91 @@ validateNewTransaction cfg wti tx txsz origValues st is =
   case runExcept (applyTx cfg wti isSlotNo tx st) of
     Left err -> (Left err, \_dur -> is)
     Right (st', vtx) ->
-      ( Right (vtx, projectLedgerTables st')
-      , \dur ->
-          is
-            { isTxs =
-                isTxs
-                  :> TxTicket
-                    (ValidatedTxWithDiffs vtx (projectLedgerTables st'))
-                    nextTicketNo
-                    (MkTxMeasureWithDiffTime txsz dur)
-            , isTxKeys = isTxKeys <> getTransactionKeySets tx
-            , isTxValues = ltliftA2 unionValues isTxValues origValues
-            , isTxIds = Set.insert (txId tx) isTxIds
-            , isLedgerState = prependMempoolDiffs isLedgerState st'
-            , isLastTicketNo = nextTicketNo
-            }
-      )
+      let txDiffs = projectLedgerTables st'
+       in ( Right (vtx, txDiffs)
+          , \dur -> case txInclusionLane tx of
+              UrgentLane -> addUrgentTx st' txDiffs vtx dur
+              OptimisticLane -> addOptimisticTx st' txDiffs vtx dur
+          )
  where
   IS
     { isTxs
+    , isMempoolLanes
     , isTxIds
     , isTxKeys
     , isTxValues
     , isLedgerState
+    , isUrgentLedgerState
     , isLastTicketNo
     , isSlotNo
     } = is
 
   nextTicketNo = succ isLastTicketNo
+
+  newTxTicket vtx txDiffs dur =
+    mkMempoolTxTicket
+      vtx
+      txDiffs
+      nextTicketNo
+      (MkTxMeasureWithDiffTime txsz dur)
+
+  addOptimisticTx st' txDiffs vtx dur =
+    let txTicket = newTxTicket vtx txDiffs dur
+     in is
+          { isTxs = isTxs :> txTicket
+          , isMempoolLanes =
+              appendMempoolLaneTx OptimisticLane txTicket isMempoolLanes
+          , isTxKeys = isTxKeys <> getTransactionKeySets tx
+          , isTxValues = ltliftA2 unionValues isTxValues origValues
+          , isTxIds = Set.insert (txId tx) isTxIds
+          , isLedgerState = prependMempoolDiffs isLedgerState st'
+          , isLastTicketNo = nextTicketNo
+          }
+
+  addUrgentTx st' txDiffs vtx dur =
+    let txTicket = newTxTicket vtx txDiffs dur
+        mempoolLanesWithUrgent =
+          appendMempoolLaneTx UrgentLane txTicket isMempoolLanes
+        urgentLedgerState' = prependMempoolDiffs isUrgentLedgerState st'
+        allValues = ltliftA2 unionValues isTxValues origValues
+
+        inputOptimisticTxs =
+          map wrapMempoolTxTicket $
+            laneTickets OptimisticLane mempoolLanesWithUrgent
+        inputOptimisticKeys =
+          Foldable.foldMap'
+            (getTransactionKeySets . txForgetValidated . fst3)
+            inputOptimisticTxs
+
+        ReapplyTxsResult _ validOptimisticTxs stFinal =
+          reapplyTxs @blk @Collect cfg isSlotNo inputOptimisticTxs $
+            applyMempoolDiffs allValues inputOptimisticKeys urgentLedgerState'
+
+        validUrgentTickets = laneTickets UrgentLane mempoolLanesWithUrgent
+        validOptimisticTickets = map unwrapMempoolTxTicket validOptimisticTxs
+        validMempoolLanes =
+          MempoolLanes
+            { urgentLaneTxs = TxSeq.fromList validUrgentTickets
+            , optimisticLaneTxs = TxSeq.fromList validOptimisticTickets
+            }
+        validTickets = orderedLaneTickets validMempoolLanes
+        outputKeys = Foldable.foldMap' mempoolTxTicketKeySets validTickets
+        outputDiffs = mempoolTxTicketsDiffs validOptimisticTickets
+     in is
+          { isTxs = TxSeq.fromList validTickets
+          , isMempoolLanes = validMempoolLanes
+          , isTxIds = Set.fromList $ map mempoolTxTicketId validTickets
+          , isTxKeys = outputKeys
+          , isTxValues = ltliftA2 restrictValuesMK allValues outputKeys
+          , isLedgerState =
+              stFinal
+                `withLedgerTables` ltliftA2
+                  rawPrependDiffs
+                  (projectLedgerTables urgentLedgerState')
+                  outputDiffs
+          , isUrgentLedgerState = urgentLedgerState'
+          , isLastTicketNo = nextTicketNo
+          }
 
 -- | Revalidate the given transactions against the given ticked ledger state,
 -- producing a new 'InternalState'.
@@ -415,36 +571,73 @@ revalidateTxsFor ::
   [TxTicket (TxMeasureWithDiffTime blk) (ValidatedTxWithDiffs blk)] ->
   RevalidateTxsResult blk
 revalidateTxsFor capacityOverride cfg slot st values lastTicketNo txTickets =
-  let inputTxs = map wrap txTickets
-      inputKeys = Foldable.foldMap' (getTransactionKeySets . txForgetValidated . fst3) inputTxs
+  let mempoolLanes =
+        mempoolLanesFromTickets txTickets
+      urgentTxTickets =
+        laneTickets UrgentLane mempoolLanes
+      optimisticTxTickets =
+        laneTickets OptimisticLane mempoolLanes
 
-      ReapplyTxsResult err validTxs st' =
-        reapplyTxs @blk @Collect cfg slot inputTxs $
+      inputUrgentTxs = map wrapMempoolTxTicket urgentTxTickets
+      inputOptimisticTxs = map wrapMempoolTxTicket optimisticTxTickets
+      inputKeys = Foldable.foldMap' mempoolTxTicketKeySets txTickets
+
+      ReapplyTxsResult urgentErr validUrgentTxs stUrgent =
+        reapplyTxs @blk @Collect cfg slot inputUrgentTxs $
           applyMempoolDiffs values inputKeys st
 
-      outputKeys = Foldable.foldMap' (getTransactionKeySets . txForgetValidated . fst3) validTxs
-      outputDiffs = Foldable.foldl' rawPrependDiffs (DiffMK mempty) $ map (getLedgerTables . snd3) validTxs
+      validUrgentTickets = map unwrapMempoolTxTicket validUrgentTxs
+      urgentDiffs = mempoolTxTicketsDiffs validUrgentTickets
+      urgentLedgerState =
+        stUrgent
+          `withLedgerTables` ltliftA2
+            rawPrependDiffs
+            (projectLedgerTables st)
+            urgentDiffs
+
+      inputOptimisticKeys =
+        Foldable.foldMap'
+          (getTransactionKeySets . txForgetValidated . fst3)
+          inputOptimisticTxs
+
+      ReapplyTxsResult optimisticErr validOptimisticTxs stFinal =
+        reapplyTxs @blk @Collect cfg slot inputOptimisticTxs $
+          applyMempoolDiffs values inputOptimisticKeys urgentLedgerState
+
+      validOptimisticTickets = map unwrapMempoolTxTicket validOptimisticTxs
+      validMempoolLanes =
+        MempoolLanes
+          { urgentLaneTxs = TxSeq.fromList validUrgentTickets
+          , optimisticLaneTxs = TxSeq.fromList validOptimisticTickets
+          }
+      validTickets = orderedLaneTickets validMempoolLanes
+      outputKeys = Foldable.foldMap' mempoolTxTicketKeySets validTickets
+      outputDiffs = mempoolTxTicketsDiffs $ validUrgentTickets <> validOptimisticTickets
+      laneCapacities =
+        mkLaneCapacities $
+          computeMempoolLaneCapacities cfg stFinal capacityOverride
    in RevalidateTxsResult
         ( IS
-            { isTxs = TxSeq.fromList $ map unwrap validTxs
-            , isTxIds = Set.fromList $ map (txId . txForgetValidated . fst3) validTxs
+            { isTxs = TxSeq.fromList validTickets
+            , isMempoolLanes = validMempoolLanes
+            , isTxIds = Set.fromList $ map mempoolTxTicketId validTickets
             , isTxKeys = outputKeys
             , isTxValues = ltliftA2 restrictValuesMK values outputKeys
             , isLedgerState =
-                st'
-                  `withLedgerTables` (ltliftA2 rawPrependDiffs (projectLedgerTables st) (LedgerTables outputDiffs))
+                stFinal
+                  `withLedgerTables` ltliftA2
+                    rawPrependDiffs
+                    (projectLedgerTables st)
+                    outputDiffs
+            , isUrgentLedgerState = urgentLedgerState
             , isTip = castPoint $ getTip st
             , isSlotNo = slot
             , isLastTicketNo = lastTicketNo
-            , isCapacity = computeMempoolCapacity cfg st' capacityOverride
+            , isCapacity = totalLaneCapacity laneCapacities
+            , isLaneCapacities = laneCapacities
             }
         )
-        err
- where
-  wrap = \(TxTicket (ValidatedTxWithDiffs tx df) tk tz) -> (tx, df, (tk, tz))
-  unwrap = \(tx, df, (tk, tz)) -> TxTicket (ValidatedTxWithDiffs tx df) tk tz
-  fst3 (x, _, _) = x
-  snd3 (_, x, _) = x
+        (urgentErr <> optimisticErr)
 
 data RevalidateTxsResult blk
   = RevalidateTxsResult
@@ -470,33 +663,16 @@ computeSnapshot ::
   [TxTicket (TxMeasureWithDiffTime blk) (ValidatedTxWithDiffs blk)] ->
   MempoolSnapshot blk
 computeSnapshot capacityOverride cfg slot st values lastTicketNo txTickets =
-  let inputTxs = map wrap txTickets
-      inputKeys = Foldable.foldMap' (getTransactionKeySets . txForgetValidated . fst3) inputTxs
-
-      ReapplyTxsResult _ validatedTxs st' =
-        reapplyTxs @blk @Discard cfg slot inputTxs $
-          applyMempoolDiffs values inputKeys st
-   in snapshotFromIS $
-        IS
-          { isTxs = TxSeq.fromList $ map unwrap validatedTxs
-          , isTxIds = Set.fromList $ map (txId . txForgetValidated . fst3) validatedTxs
-          , -- These two can be empty since we don't need the resulting
-            -- values at all when making a snapshot, as we won't update
-            -- the internal state.
-            isTxKeys = emptyLedgerTables
-          , isTxValues = emptyLedgerTables
-          , -- This one can use the empty tables because we don't use the
-            -- resulting ledger state except for its point
-            isLedgerState = st' `withLedgerTables` emptyLedgerTables
-          , isTip = castPoint $ getTip st
-          , isSlotNo = slot
-          , isLastTicketNo = lastTicketNo
-          , isCapacity = computeMempoolCapacity cfg st' capacityOverride
-          }
- where
-  fst3 (x, _, _) = x
-  wrap = (\(TxTicket (ValidatedTxWithDiffs tx df) tk tz) -> (tx, (), (df, tk, tz)))
-  unwrap = (\(tx, (), (df, tk, tz)) -> (TxTicket (ValidatedTxWithDiffs tx df) tk tz))
+  snapshotFromIS $
+    newInternalState $
+      revalidateTxsFor
+        capacityOverride
+        cfg
+        slot
+        st
+        values
+        lastTicketNo
+        txTickets
 
 {-------------------------------------------------------------------------------
   Conversions
@@ -505,7 +681,7 @@ computeSnapshot capacityOverride cfg slot st values lastTicketNo txTickets =
 -- | Create a Mempool Snapshot from a given Internal State of the mempool.
 snapshotFromIS ::
   forall blk.
-  (HasTxId (GenTx blk), TxLimits blk, GetTip (TickedLedgerState blk)) =>
+  (LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
   InternalState blk ->
   MempoolSnapshot blk
 snapshotFromIS is =
@@ -518,6 +694,7 @@ snapshotFromIS is =
     , snapshotSlotNo = isSlotNo is
     , snapshotStateHash = pointHash $ castPoint $ getTip $ isLedgerState is
     , snapshotTake = implSnapshotTake is
+    , snapshotTakeForForge = implSnapshotTakeForForge is
     , snapshotPoint = castPoint $ getTip $ isLedgerState is
     }
  where
@@ -540,10 +717,42 @@ snapshotFromIS is =
     InternalState blk ->
     TxMeasure blk ->
     ([Validated (GenTx blk)], TxMeasureWithDiffTime blk)
-  implSnapshotTake IS{isTxs} limit =
-    (map (validatedTx . TxSeq.txTicketTx) (TxSeq.toList x), TxSeq.toSize x)
+  implSnapshotTake is' limit =
+    (rbTxs, rbSize)
    where
-    (x, _y) = TxSeq.splitAfterTxSize isTxs $ MkTxMeasureWithDiffTime limit InfiniteDiffTimeMeasure
+    (rbTxs, _ebTxs, rbSize, _laneSummary) = implSnapshotTakeForForge is' limit Nothing
+
+  implSnapshotTakeForForge ::
+    InternalState blk ->
+    TxMeasure blk ->
+    Maybe (TxMeasure blk) ->
+    ( [Validated (GenTx blk)]
+    , [Validated (GenTx blk)]
+    , TxMeasureWithDiffTime blk
+    , ForgeLaneSummary
+    )
+  implSnapshotTakeForForge IS{isMempoolLanes} rbLimit mayEbLimit =
+    ( toValidatedTxs forgeRegularBlockTxs
+    , toValidatedTxs forgeEndorserBlockTxs
+    , forgeRegularBlockSize
+    , summariseForgeSelection forgeSelection
+    )
+   where
+    forgeSelection@ForgeSelection
+      { forgeRegularBlockTxs
+      , forgeEndorserBlockTxs
+      , forgeRegularBlockSize
+      } =
+        selectForForge
+          (MkTxMeasureWithDiffTime rbLimit InfiniteDiffTimeMeasure)
+          (MkTxMeasureWithDiffTime <$> mayEbLimit <*> pure InfiniteDiffTimeMeasure)
+          isMempoolLanes
+
+  toValidatedTxs ::
+    [MempoolTxTicket blk] ->
+    [Validated (GenTx blk)]
+  toValidatedTxs =
+    map (validatedTx . TxSeq.txTicketTx)
 
   implSnapshotGetTx ::
     InternalState blk ->
