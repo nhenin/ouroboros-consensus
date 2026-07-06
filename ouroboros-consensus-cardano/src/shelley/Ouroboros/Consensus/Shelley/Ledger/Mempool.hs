@@ -89,7 +89,7 @@ import Cardano.Ledger.Dijkstra.TxBody (DijkstraEraTxBody (..))
 import Cardano.Ledger.Coin (unCoin)
 import Cardano.Ledger.DynamicPricing.InclusionStrategy (Inclusion (..))
 import Cardano.Ledger.DynamicPricing.Pricing (unInclusionPrice)
-import Cardano.Ledger.DynamicPricing.Repricing (optimisticBlockFactor)
+import Cardano.Ledger.DynamicPricing.Repricing (BlockCapacity (..), optimisticBlockCapacity)
 import Cardano.Ledger.DynamicPricing.State (currentPrice)
 import qualified Cardano.Ledger.Dijkstra.Rules as DijkstraEra
 import Cardano.Ledger.Shelley.LedgerState
@@ -761,13 +761,13 @@ leiosEndorserBlockMeasure st =
     alonzo = alonzoMeasure conway
     pparams = getPParams $ tickedShelleyLedgerState st
     -- Keep the forge's optimistic EB byte capacity equal to the ledger's
-    -- optimistic byte budget ('optimisticBlockFactor' x the RB), clamped to the
-    -- Leios EB closure-size transport limit. Otherwise the forge over-fills the
-    -- EB and the ledger rejects it with OptimisticOverflowsBlock.
-    ByteSize32 rbMaxBytes = unIgnoringOverflow (byteSize alonzo)
+    -- optimistic byte budget ('optimisticBlockCapacity', the real mainnet EB
+    -- budget), clamped to the Leios EB closure-size transport limit. Otherwise
+    -- the forge over-fills the EB and the ledger rejects it with
+    -- OptimisticOverflowsBlock.
     ByteSize32 transportMaxBytes = Leios.leiosEBMaxClosureSize
     ebMaxBytes =
-      ByteSize32 (min (fromIntegral optimisticBlockFactor * rbMaxBytes) transportMaxBytes)
+      ByteSize32 (min (fromInteger (unBlockCapacity optimisticBlockCapacity)) transportMaxBytes)
    in
     DijkstraMeasure
       { conwayMeasure =
