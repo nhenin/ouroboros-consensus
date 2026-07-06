@@ -18,6 +18,7 @@ module Ouroboros.Consensus.Mempool.Impl.Common
   , LaneCapacities (..)
   , MempoolLanes (..)
   , laneCapacityFor
+  , laneTimeoutCapacity
   , mempoolLaneTxSeq
   , ValidatedTxWithDiffs (..)
   , isMempoolSize
@@ -504,48 +505,28 @@ validateNewTransaction cfg wti tx txsz origValues st is =
           , isLastTicketNo = nextTicketNo
           }
 
+  -- An urgent admission is O(1), exactly like an optimistic one. The
+  -- first-come admission policy already validated the new transaction against
+  -- the FULL mempool view and rejected any input conflict, so it is disjoint
+  -- from every admitted transaction in both lanes: it cannot invalidate any
+  -- optimistic transaction, and its diffs commute with theirs. Re-applying the
+  -- whole optimistic lane here (as this code once did) is therefore a no-op
+  -- that costs O(mempool) per urgent admission — measured live as a 40x
+  -- ingress asymmetry between the lanes. The one extra step versus the
+  -- optimistic case: the urgent-only view (what a ranking block may use,
+  -- since on chain it applies before any endorser block) gets the same
+  -- O(1) prepend.
   addUrgentTx st' txDiffs vtx dur =
     let txTicket = newTxTicket vtx txDiffs dur
-        mempoolLanesWithUrgent =
-          appendMempoolLaneTx UrgentLane txTicket isMempoolLanes
-        urgentLedgerState' = prependMempoolDiffs isUrgentLedgerState st'
-        allValues = ltliftA2 unionValues isTxValues origValues
-
-        inputOptimisticTxs =
-          map wrapMempoolTxTicket $
-            laneTickets OptimisticLane mempoolLanesWithUrgent
-        inputOptimisticKeys =
-          Foldable.foldMap'
-            (getTransactionKeySets . txForgetValidated . fst3)
-            inputOptimisticTxs
-
-        ReapplyTxsResult _ validOptimisticTxs stFinal =
-          reapplyTxs @blk @Collect cfg isSlotNo inputOptimisticTxs $
-            applyMempoolDiffs allValues inputOptimisticKeys urgentLedgerState'
-
-        validUrgentTickets = laneTickets UrgentLane mempoolLanesWithUrgent
-        validOptimisticTickets = map unwrapMempoolTxTicket validOptimisticTxs
-        validMempoolLanes =
-          MempoolLanes
-            { urgentLaneTxs = TxSeq.fromList validUrgentTickets
-            , optimisticLaneTxs = TxSeq.fromList validOptimisticTickets
-            }
-        validTickets = orderedLaneTickets validMempoolLanes
-        outputKeys = Foldable.foldMap' mempoolTxTicketKeySets validTickets
-        outputDiffs = mempoolTxTicketsDiffs validOptimisticTickets
      in is
-          { isTxs = TxSeq.fromList validTickets
-          , isMempoolLanes = validMempoolLanes
-          , isTxIds = Set.fromList $ map mempoolTxTicketId validTickets
-          , isTxKeys = outputKeys
-          , isTxValues = ltliftA2 restrictValuesMK allValues outputKeys
-          , isLedgerState =
-              stFinal
-                `withLedgerTables` ltliftA2
-                  rawPrependDiffs
-                  (projectLedgerTables urgentLedgerState')
-                  outputDiffs
-          , isUrgentLedgerState = urgentLedgerState'
+          { isTxs = isTxs :> txTicket
+          , isMempoolLanes =
+              appendMempoolLaneTx UrgentLane txTicket isMempoolLanes
+          , isTxKeys = isTxKeys <> getTransactionKeySets tx
+          , isTxValues = ltliftA2 unionValues isTxValues origValues
+          , isTxIds = Set.insert (txId tx) isTxIds
+          , isLedgerState = prependMempoolDiffs isLedgerState st'
+          , isUrgentLedgerState = prependMempoolDiffs isUrgentLedgerState st'
           , isLastTicketNo = nextTicketNo
           }
 
