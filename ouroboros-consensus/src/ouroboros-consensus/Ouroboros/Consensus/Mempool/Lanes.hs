@@ -35,6 +35,7 @@ module Ouroboros.Consensus.Mempool.Lanes
   , selectForForge
     -- * Forge lane summary
   , LaneTxCount (..)
+  , LaneByteCount (..)
   , ForgeLaneSummary (..)
   , summariseForgeSelection
   , renderForgeLaneSummary
@@ -47,7 +48,12 @@ import Data.Measure (Measure)
 import qualified Data.Measure as Measure
 import GHC.Generics (Generic)
 import NoThunks.Class
-import Ouroboros.Consensus.Ledger.SupportsMempool (MempoolLane (..))
+import Data.Word (Word32)
+import Ouroboros.Consensus.Ledger.SupportsMempool
+  ( ByteSize32 (..)
+  , HasByteSize (..)
+  , MempoolLane (..)
+  )
 import Ouroboros.Consensus.Mempool.TxSeq (TxSeq (..), TxTicket (..))
 import qualified Ouroboros.Consensus.Mempool.TxSeq as TxSeq
 
@@ -264,6 +270,12 @@ takeTicketsWithin limit start =
 
 -- | A transaction count within one lane of one block.
 newtype LaneTxCount = LaneTxCount {unLaneTxCount :: Int}
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
+
+-- | Bytes a lane's transactions occupy in their block — the block's true
+-- fullness, since capacity is a byte budget, not a transaction count.
+newtype LaneByteCount = LaneByteCount {unLaneByteCount :: Word32}
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass NoThunks
 
@@ -279,6 +291,11 @@ data ForgeLaneSummary = ForgeLaneSummary
   -- ^ Urgent txs in the regular block (the regular block is urgent-only).
   , optimisticInEndorserBlock :: !LaneTxCount
   -- ^ Optimistic txs carried by the endorser block.
+  , urgentBytesInRegularBlock :: !LaneByteCount
+  -- ^ Bytes the urgent txs occupy in the regular block. Capacity is a byte
+  -- budget, so this — not the tx count — is the block's true fullness.
+  , optimisticBytesInEndorserBlock :: !LaneByteCount
+  -- ^ Bytes the optimistic txs occupy in the endorser block.
   , urgentWaiting :: !LaneTxCount
   -- ^ Urgent txs still waiting in the lane at forge time (the queue depth).
   , optimisticWaiting :: !LaneTxCount
@@ -293,6 +310,7 @@ data ForgeLaneSummary = ForgeLaneSummary
 -- optimistic), so each forged count is just that block's size — no classifier
 -- needed. The waiting counts are the whole lane at forge time (queue depth).
 summariseForgeSelection ::
+  HasByteSize sz =>
   ForgeSelection sz tx ->
   ForgeLaneSummary
 summariseForgeSelection
@@ -305,9 +323,17 @@ summariseForgeSelection
     ForgeLaneSummary
       { urgentInRegularBlock = LaneTxCount (length forgeRegularBlockTxs)
       , optimisticInEndorserBlock = LaneTxCount (length forgeEndorserBlockTxs)
+      , urgentBytesInRegularBlock = ticketBytes forgeRegularBlockTxs
+      , optimisticBytesInEndorserBlock = ticketBytes forgeEndorserBlockTxs
       , urgentWaiting = LaneTxCount forgeUrgentWaiting
       , optimisticWaiting = LaneTxCount forgeOptimisticWaiting
       }
+ where
+  ticketBytes =
+    LaneByteCount
+      . Foldable.foldl'
+        (\acc ticket -> acc + unByteSize32 (txMeasureByteSize (txTicketSize ticket)))
+        0
 
 -- | A compact one-line rendering of a 'ForgeLaneSummary' for trace output.
 renderForgeLaneSummary :: ForgeLaneSummary -> String
@@ -316,6 +342,10 @@ renderForgeLaneSummary summary =
     <> show (unLaneTxCount (urgentInRegularBlock summary))
     <> ", EB optimistic="
     <> show (unLaneTxCount (optimisticInEndorserBlock summary))
+    <> ", rbBytes="
+    <> show (unLaneByteCount (urgentBytesInRegularBlock summary))
+    <> ", ebBytes="
+    <> show (unLaneByteCount (optimisticBytesInEndorserBlock summary))
 
 -- | A compact one-line rendering of the per-lane queue depth at forge time.
 renderForgeQueueSummary :: ForgeLaneSummary -> String
