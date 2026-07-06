@@ -395,9 +395,14 @@ pureTryAddTx mpEnv cfg wti tx is values =
           | let MkTxMeasureWithDiffTime txssz _txsdifftime = laneCurrentSize
           , not $ txssz `Measure.plus` txsz Measure.<= laneCapacity ->
               NotEnoughSpaceLeft
-          | Just toCfg <- mbToCfg
-          , let MkTxMeasureWithDiffTime _txssz txsdifftime = currentSize
-          , not $ txsdifftime Measure.<= FiniteDiffTimeMeasure (mempoolTimeoutCapacity toCfg) ->
+          | -- Diffusion-time budget, PER LANE (split like the byte budgets):
+            -- the whole-pool check let a deep patient backlog saturate the
+            -- shared budget and block urgent admission — priority inversion.
+            Just toCfg <- mbToCfg
+          , let MkTxMeasureWithDiffTime _txssz laneDiffTime = laneCurrentSize
+          , not $
+              laneDiffTime
+                Measure.<= FiniteDiffTimeMeasure (laneTimeoutCapacity lane (mempoolTimeoutCapacity toCfg)) ->
               NotEnoughSpaceLeft
           | otherwise ->
               case validateNewTransaction cfg wti tx txsz values st is of
@@ -423,7 +428,6 @@ pureTryAddTx mpEnv cfg wti tx is values =
                           (isMempoolSize (is' dur))
                       )
  where
-  currentSize = TxSeq.toSize (isTxs is)
   lane = txInclusionLane tx
   txKeys = getTransactionKeySets tx
   laneTxs = mempoolLaneTxSeq lane (isMempoolLanes is)

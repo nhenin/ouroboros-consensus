@@ -29,6 +29,7 @@ module Ouroboros.Consensus.Mempool.Lanes
   , LaneCapacities (..)
   , mkLaneCapacities
   , laneCapacityFor
+  , laneTimeoutCapacity
   , totalLaneCapacity
     -- * Forge selection
   , ForgeSelection (..)
@@ -42,6 +43,7 @@ module Ouroboros.Consensus.Mempool.Lanes
   , renderForgeQueueSummary
   ) where
 
+import Data.Time.Clock (DiffTime)
 import qualified Data.Foldable as Foldable
 import Data.List (sortOn)
 import Data.Measure (Measure)
@@ -165,6 +167,15 @@ laneCapacityFor ::
 laneCapacityFor = \case
   UrgentLane -> urgentLaneCapacity
   OptimisticLane -> optimisticLaneCapacity
+
+-- | Each lane owns a share of the mempool's diffusion-time budget: the urgent
+-- lane keeps a guaranteed third, the patient lane takes the rest. The lanes
+-- are separate markets end to end: a full patient lane must never block
+-- urgent admission (measured live: a deep optimistic backlog starved urgent
+-- ingress through the shared budget).
+laneTimeoutCapacity :: MempoolLane -> DiffTime -> DiffTime
+laneTimeoutCapacity UrgentLane total = total / 3
+laneTimeoutCapacity OptimisticLane total = total * 2 / 3
 
 -- | The combined capacity of both lanes.
 totalLaneCapacity ::
