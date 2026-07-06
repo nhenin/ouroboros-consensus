@@ -105,7 +105,7 @@ import qualified Cardano.Ledger.Shelley.Rules as ShelleyEra
 import Cardano.Protocol.Crypto (Crypto)
 import Control.Arrow ((+++))
 import Control.Monad (guard)
-import Control.Monad.Except (Except, liftEither)
+import Control.Monad.Except (Except, liftEither, throwError)
 import Control.Monad.Identity (Identity (..))
 import Data.DerivingVia (InstantiatedAt (..))
 import Data.Foldable (toList)
@@ -338,27 +338,29 @@ reapplyShelleyTx ::
   TickedLedgerState (ShelleyBlock proto era) ValuesMK ->
   Except (ApplyTxErr (ShelleyBlock proto era)) (TickedLedgerState (ShelleyBlock proto era) ValuesMK)
 reapplyShelleyTx cfg slot vgtx st0 = do
-  -- Full re-validation (not SL.reapplyTx) so the dynamic-pricing quote is re-checked
-  -- against the new tip: an admitted tx whose bid the risen quote has now overtaken
-  -- fails U1 (BidBelowQuote) and is dropped, emitting Mempool.RemoveTxs. SL.reapplyTx
-  -- trusts the already-Validated tx and skips the predicate checks, so a price rise
-  -- would never evict it. (Prototype scope: this makes re-validation full for every
-  -- Shelley-based era; a production version would re-check only the moving quote.)
-  let st1 = stowLedgerTables st0
-      innerSt = tickedShelleyLedgerState st1
+  -- Cheap reapply (admission already ran the full checks) PLUS the one
+  -- dynamic-pricing predicate that moves under a new tip: U1, the bid against
+  -- the current quote — O(1) per transaction. The previous full re-validation
+  -- made every block's mempool sync cost O(mempool × full-check), which
+  -- starved admissions under a deep backlog.
+  case recheckTxPrice innerSt (SL.extractTx vtx) of
+    Just err -> throwError err
+    Nothing -> pure ()
 
-  (mempoolState', _revalidated) <-
-    applyShelleyBasedTx
-      (shelleyLedgerGlobals cfg)
-      (SL.mkMempoolEnv innerSt slot)
-      (SL.mkMempoolState innerSt)
-      DoNotIntervene
-      (SL.extractTx vtx)
+  mempoolState' <-
+    liftEither $
+      SL.reapplyTx
+        (shelleyLedgerGlobals cfg)
+        (SL.mkMempoolEnv innerSt slot)
+        (SL.mkMempoolState innerSt)
+        vtx
 
   pure $
     unstowLedgerTables $
       set theLedgerLens mempoolState' st1
  where
+  st1 = stowLedgerTables st0
+  innerSt = tickedShelleyLedgerState st1
   ShelleyValidatedTx _txid vtx = vgtx
 
 -- | The lens combinator

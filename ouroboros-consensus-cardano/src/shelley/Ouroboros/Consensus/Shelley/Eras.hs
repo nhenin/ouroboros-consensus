@@ -52,6 +52,7 @@ import qualified Cardano.Ledger.Conway.Rules as SL
   )
 import qualified Cardano.Ledger.Conway.State as CG
 import Cardano.Ledger.Dijkstra (ApplyTxError (DijkstraApplyTxError), DijkstraEra)
+import Cardano.Ledger.Dijkstra.Rules (recheckBidCoversQuote)
 import qualified Cardano.Ledger.Dijkstra.Rules as Dijkstra
 import qualified Cardano.Ledger.Dijkstra.Rules as SL
   ( DijkstraLedgerPredFailure (..)
@@ -138,6 +139,15 @@ class
   -- | Whether the era has an instance of 'CG.ConwayEraGov'
   getConwayEraGovDict :: proxy era -> Maybe (ConwayEraGovDict era)
 
+  -- | Dynamic pricing is the ONE thing a cheap mempool reapply must still
+  -- re-check: the quote moves with every block, so an admitted bid can fall
+  -- below it. O(1) per transaction; eras without pricing re-check nothing.
+  recheckTxPrice ::
+    SL.NewEpochState era ->
+    Core.Tx TopTx era ->
+    Maybe (SL.ApplyTxError era)
+  recheckTxPrice _ _ = Nothing
+
   mkEraMkMempoolApplyTxError ::
     proxy era -> Maybe (Text -> SL.ApplyTxError era)
 
@@ -220,6 +230,13 @@ instance ShelleyBasedEra DijkstraEra where
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict _ = Just ConwayEraGovDict
+
+  recheckTxPrice nes tx =
+    DijkstraApplyTxError . pure . Core.injectFailure
+      <$> recheckBidCoversQuote pp utxoState tx
+   where
+    utxoState = SL.lsUTxOState (SL.esLState (SL.nesEs nes))
+    pp = SL.nesEs nes ^. SL.curPParamsEpochStateL
 
   -- TODO we'll need to change the mini protocol (backwards-incompatibly?) to
   -- use MempoolFailure type family instead of just PredicateFailure type
