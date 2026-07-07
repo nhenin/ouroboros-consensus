@@ -712,11 +712,11 @@ snapshotFromIS is =
     , TxMeasureWithDiffTime blk
     , ForgeLaneSummary
     )
-  implSnapshotTakeForForge IS{isMempoolLanes} rbLimit mayEbLimit =
+  implSnapshotTakeForForge IS{isMempoolLanes, isLaneCapacities} rbLimit mayEbLimit =
     ( toValidatedTxs forgeRegularBlockTxs
     , toValidatedTxs forgeEndorserBlockTxs
     , forgeRegularBlockSize
-    , summariseForgeSelection forgeSelection
+    , summariseForgeSelection lanePoolFill forgeSelection
     )
    where
     forgeSelection@ForgeSelection
@@ -728,6 +728,26 @@ snapshotFromIS is =
           (MkTxMeasureWithDiffTime rbLimit InfiniteDiffTimeMeasure)
           (MkTxMeasureWithDiffTime <$> mayEbLimit <*> pure InfiniteDiffTimeMeasure)
           isMempoolLanes
+
+    -- The pool view: where each lane stands against its admission
+    -- capacities. The time dimension is digested here because the
+    -- difftime-carrying measure is concrete only at this type.
+    lanePoolFill =
+      LanePoolFill
+        { urgentPoolBytes = laneBytes (laneSize UrgentLane)
+        , urgentPoolByteCapacity = capBytes (laneCapacityFor UrgentLane isLaneCapacities)
+        , urgentPoolSeconds = laneSeconds (laneSize UrgentLane)
+        , optimisticPoolBytes = laneBytes (laneSize OptimisticLane)
+        , optimisticPoolByteCapacity = capBytes (laneCapacityFor OptimisticLane isLaneCapacities)
+        , optimisticPoolSeconds = laneSeconds (laneSize OptimisticLane)
+        }
+     where
+      laneSize lane = TxSeq.toSize (mempoolLaneTxSeq lane isMempoolLanes)
+      laneBytes (MkTxMeasureWithDiffTime m _) = LaneByteCount (unByteSize32 (txMeasureByteSize m))
+      capBytes m = LaneByteCount (unByteSize32 (txMeasureByteSize m))
+      laneSeconds (MkTxMeasureWithDiffTime _ d) = case d of
+        FiniteDiffTimeMeasure t -> realToFrac t
+        InfiniteDiffTimeMeasure -> 0
 
   toValidatedTxs ::
     [MempoolTxTicket blk] ->

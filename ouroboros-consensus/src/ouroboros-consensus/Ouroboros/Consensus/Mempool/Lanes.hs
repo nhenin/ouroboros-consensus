@@ -38,6 +38,7 @@ module Ouroboros.Consensus.Mempool.Lanes
   , LaneTxCount (..)
   , LaneByteCount (..)
   , ForgeLaneSummary (..)
+  , LanePoolFill (..)
   , summariseForgeSelection
   , renderForgeLaneSummary
   , renderForgeQueueSummary
@@ -206,6 +207,10 @@ data ForgeSelection sz tx = ForgeSelection
   -- before the regular-block size limit is applied) — the lane's queue depth.
   , forgeOptimisticWaiting :: !Int
   -- ^ Transactions waiting in the optimistic lane at forge time — its queue depth.
+  , forgeEndorserBlockHeld :: !Bool
+  -- ^ True when optimistic transactions were waiting but the endorser block
+  -- was withheld because the selection sat below the min-fill threshold
+  -- (Giorgos's rule) — they pool for the next round.
   }
 
 -- | Pick the transactions for the next block from the lanes, following the
@@ -220,8 +225,15 @@ data ForgeSelection sz tx = ForgeSelection
 -- lands in the regular block, so it is always applied after every urgent one (on
 -- linear-Leios the endorser block applies later, at certification). Without an
 -- endorser block the optimistic lane is simply not forged this round.
+--
+-- An endorser block is only issued when it is worth certifying: at least half
+-- a regular block full (Giorgos's min-fill rule, |RB|/2 in bytes). Below that
+-- the whole selection is withheld and the transactions pool in the lane for
+-- the next round — in the low-traffic case nothing is served later than plain
+-- Praos with dynamic pricing would have served it, because the second half of
+-- the regular block is the price controller's headroom, not free space.
 selectForForge ::
-  Measure sz =>
+  (Measure sz, HasByteSize sz) =>
   -- | Regular-block size limit.
   sz ->
   -- | Endorser-block size limit, when the era has one.
@@ -231,10 +243,12 @@ selectForForge ::
 selectForForge rbLimit mayEbLimit MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
   ForgeSelection
     { forgeRegularBlockTxs = urgentRbTickets
-    , forgeEndorserBlockTxs = optimisticEbTickets
+    , forgeEndorserBlockTxs = if endorserBlockWorthIssuing then optimisticEbTickets else []
     , forgeRegularBlockSize = urgentRbSize
     , forgeUrgentWaiting = length urgentWaiting
     , forgeOptimisticWaiting = length optimisticWaiting
+    , forgeEndorserBlockHeld =
+        not endorserBlockWorthIssuing && not (null optimisticEbTickets)
     }
  where
   urgentWaiting = TxSeq.toList urgentLaneTxs
@@ -243,13 +257,17 @@ selectForForge rbLimit mayEbLimit MempoolLanes{urgentLaneTxs, optimisticLaneTxs}
   (urgentRbTickets, _urgentRest, urgentRbSize) =
     takeTicketsWithin rbLimit Measure.zero urgentWaiting
 
-  optimisticEbTickets =
+  (optimisticEbTickets, optimisticEbSize) =
     case mayEbLimit of
-      Nothing -> []
+      Nothing -> ([], Measure.zero)
       Just ebLimit ->
-        let (taken, _rest, _ebSize) =
+        let (taken, _rest, ebSize) =
               takeTicketsWithin ebLimit Measure.zero optimisticWaiting
-         in taken
+         in (taken, ebSize)
+
+  endorserBlockWorthIssuing =
+    2 * unByteSize32 (txMeasureByteSize optimisticEbSize)
+      >= unByteSize32 (txMeasureByteSize rbLimit)
 
 -- | Take the longest ticket prefix whose cumulative size, starting from @start@,
 -- stays within @limit@. Returns the taken prefix, the remaining tickets, and the
@@ -278,6 +296,26 @@ takeTicketsWithin limit start =
 {-------------------------------------------------------------------------------
   Forge lane summary
 -------------------------------------------------------------------------------}
+
+-- | Where each lane stands against its admission capacity — the pool view.
+--
+-- A lane admits up to a byte capacity AND up to a diffusion-time budget;
+-- whichever fills first is what holds the senders back (pull-based
+-- backpressure). Digested by the caller: the time dimension is concrete only
+-- where the mempool's measure type is.
+data LanePoolFill = LanePoolFill
+  { urgentPoolBytes :: !LaneByteCount
+  -- ^ Bytes the urgent lane holds right now.
+  , urgentPoolByteCapacity :: !LaneByteCount
+  -- ^ The urgent lane's admission byte capacity.
+  , urgentPoolSeconds :: !Double
+  -- ^ Diffusion-time (seconds) the urgent lane holds right now.
+  , optimisticPoolBytes :: !LaneByteCount
+  , optimisticPoolByteCapacity :: !LaneByteCount
+  , optimisticPoolSeconds :: !Double
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
 
 -- | A transaction count within one lane of one block.
 newtype LaneTxCount = LaneTxCount {unLaneTxCount :: Int}
@@ -311,6 +349,10 @@ data ForgeLaneSummary = ForgeLaneSummary
   -- ^ Urgent txs still waiting in the lane at forge time (the queue depth).
   , optimisticWaiting :: !LaneTxCount
   -- ^ Optimistic txs still waiting in the lane at forge time (the queue depth).
+  , endorserBlockHeld :: !Bool
+  -- ^ The endorser block was withheld this round (below min fill).
+  , poolFill :: !LanePoolFill
+  -- ^ Where each lane stands against its admission capacities.
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
@@ -322,14 +364,17 @@ data ForgeLaneSummary = ForgeLaneSummary
 -- needed. The waiting counts are the whole lane at forge time (queue depth).
 summariseForgeSelection ::
   HasByteSize sz =>
+  LanePoolFill ->
   ForgeSelection sz tx ->
   ForgeLaneSummary
 summariseForgeSelection
+  fill
   ForgeSelection
     { forgeRegularBlockTxs
     , forgeEndorserBlockTxs
     , forgeUrgentWaiting
     , forgeOptimisticWaiting
+    , forgeEndorserBlockHeld
     } =
     ForgeLaneSummary
       { urgentInRegularBlock = LaneTxCount (length forgeRegularBlockTxs)
@@ -338,6 +383,8 @@ summariseForgeSelection
       , optimisticBytesInEndorserBlock = ticketBytes forgeEndorserBlockTxs
       , urgentWaiting = LaneTxCount forgeUrgentWaiting
       , optimisticWaiting = LaneTxCount forgeOptimisticWaiting
+      , endorserBlockHeld = forgeEndorserBlockHeld
+      , poolFill = fill
       }
  where
   ticketBytes =
@@ -357,6 +404,8 @@ renderForgeLaneSummary summary =
     <> show (unLaneByteCount (urgentBytesInRegularBlock summary))
     <> ", ebBytes="
     <> show (unLaneByteCount (optimisticBytesInEndorserBlock summary))
+    <> ", ebHeld="
+    <> (if endorserBlockHeld summary then "true" else "false")
 
 -- | A compact one-line rendering of the per-lane queue depth at forge time.
 renderForgeQueueSummary :: ForgeLaneSummary -> String
@@ -365,3 +414,17 @@ renderForgeQueueSummary summary =
     <> show (unLaneTxCount (urgentWaiting summary))
     <> ", optimistic="
     <> show (unLaneTxCount (optimisticWaiting summary))
+    <> ", quBytes="
+    <> show (unLaneByteCount (urgentPoolBytes fill))
+    <> ", quCap="
+    <> show (unLaneByteCount (urgentPoolByteCapacity fill))
+    <> ", quSecs="
+    <> show (urgentPoolSeconds fill)
+    <> ", qoBytes="
+    <> show (unLaneByteCount (optimisticPoolBytes fill))
+    <> ", qoCap="
+    <> show (unLaneByteCount (optimisticPoolByteCapacity fill))
+    <> ", qoSecs="
+    <> show (optimisticPoolSeconds fill)
+ where
+  fill = poolFill summary
