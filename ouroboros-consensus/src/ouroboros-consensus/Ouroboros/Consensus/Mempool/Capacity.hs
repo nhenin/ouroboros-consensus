@@ -82,10 +82,14 @@ computeMempoolLaneCapacities cfg st override =
   , optimisticCapacity
   )
  where
+  -- The lanes buffer for different promises, so their pools are sized
+  -- differently. The URGENT pool stays shallow — a fixed few dozen rounds of
+  -- its own block: time-sensitive traffic that would wait hours has already
+  -- failed its sender, and the diffusion-time window is the real policy
+  -- bound anyway. The capacity override (the operator's knob) sizes only
+  -- the PATIENT pool, which legitimately buffers many endorser blocks.
   urgentCapacity =
-    computeMempoolCapacityFromTxMeasure
-      (blockCapacityTxMeasure cfg st)
-      override
+    stimesMeasure urgentPoolRounds (blockCapacityTxMeasure cfg st)
 
   optimisticCapacity =
     case ebCapacityTxMeasure cfg st of
@@ -94,6 +98,17 @@ computeMempoolLaneCapacities cfg st override =
         computeMempoolCapacityFromTxMeasure
           ebCapacity
           override
+
+-- | How many rounds of its own regular block the urgent pool may buffer.
+urgentPoolRounds :: Word32
+urgentPoolRounds = 64
+
+stimesMeasure :: Measure txMeasure => Word32 -> txMeasure -> txMeasure
+stimesMeasure count one =
+  capacity
+ where
+  SemigroupViaMeasure capacity =
+    stimes count (SemigroupViaMeasure one)
 
 computeMempoolCapacityFromTxMeasure ::
   (Measure txMeasure, HasByteSize txMeasure) =>
