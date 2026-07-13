@@ -42,6 +42,9 @@ tests =
         , testProperty "regular block is always urgent-only" prop_regularBlockUrgentOnly
         , testProperty "endorser block is always optimistic-only" prop_endorserBlockOptimisticOnly
         , testProperty "no transaction is selected into both blocks" prop_blocksAreDisjoint
+        , testCase "endorser block is withheld below the min-fill threshold" endorserBlockWithheldBelowMinFill
+        , testCase "endorser block issues exactly on the min-fill threshold" endorserBlockIssuesOnMinFill
+        , testProperty "min-fill: withheld exactly when worth less than half a regular block" prop_minFillWithholding
         ]
     , testGroup
         "summariseForgeSelection"
@@ -52,6 +55,7 @@ tests =
         "lanes"
         [ testCase "capacities are independent and additive" capacitiesAreIndependentAndAdditive
         , testCase "logical order is urgent then optimistic by ticket" logicalOrderIsUrgentThenOptimistic
+        , testCase "diffusion-time budget splits 1/9 urgent, 8/9 optimistic" timeBudgetSplitsAsymmetrically
         ]
     ]
 
@@ -190,9 +194,60 @@ prop_blocksAreDisjoint =
         selected = labels (forgeRegularBlockTxs sel) <> labels (forgeEndorserBlockTxs sel)
      in nub selected == selected
 
+-- | Giorgos's min-fill rule: an endorser block is only worth certifying at
+-- ≥ half a regular block. Below that the selection is withheld — the txs stay
+-- in the lane and the summary reports the held flag (the dashboard's
+-- "pooling — below min fill"). Every tx here has size 1, so with rbLimit = 8
+-- the threshold is 4 optimistic txs.
+endorserBlockWithheldBelowMinFill :: Assertion
+endorserBlockWithheldBelowMinFill = do
+  let lanes = mkLanes 1 3
+      sel = selectForForge (sz 8) (Just (sz 10)) lanes
+  labels (forgeEndorserBlockTxs sel) @?= []
+  forgeEndorserBlockHeld sel @?= True
+  -- the withheld txs are pooled, not dropped: the lane still reports them waiting
+  forgeOptimisticWaiting sel @?= 3
+
+-- | The threshold is inclusive: exactly half a regular block is worth issuing.
+endorserBlockIssuesOnMinFill :: Assertion
+endorserBlockIssuesOnMinFill = do
+  let lanes = mkLanes 1 4
+      sel = selectForForge (sz 8) (Just (sz 10)) lanes
+  labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2", "o3", "o4"]
+  forgeEndorserBlockHeld sel @?= False
+
+-- | Withheld exactly when the selection is worth less than |RB|/2 — and the
+-- held flag fires only when something was actually waiting.
+prop_minFillWithholding :: Property
+prop_minFillWithholding =
+  forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+        -- unit-size txs: the would-be endorser block carries min(no, ebLimit) bytes
+        ebBytes = maybe 0 (min (fromIntegral no)) mayEbLimit
+        worthIssuing = 2 * ebBytes >= rbLimit
+     in counterexample ("ebBytes=" <> show ebBytes <> " rbLimit=" <> show rbLimit) $
+          if worthIssuing
+            then not (forgeEndorserBlockHeld sel)
+            else
+              null (forgeEndorserBlockTxs sel)
+                && forgeEndorserBlockHeld sel == (ebBytes > 0)
+
 {-------------------------------------------------------------------------------
   summariseForgeSelection
 -------------------------------------------------------------------------------}
+
+-- | A pool view for the summary tests: the summary copies it through, the
+-- assertions below only read the per-lane counts.
+emptyPoolFill :: LanePoolFill
+emptyPoolFill =
+  LanePoolFill
+    { urgentPoolBytes = LaneByteCount 0
+    , urgentPoolByteCapacity = LaneByteCount 0
+    , urgentPoolSeconds = 0
+    , optimisticPoolBytes = LaneByteCount 0
+    , optimisticPoolByteCapacity = LaneByteCount 0
+    , optimisticPoolSeconds = 0
+    }
 
 -- | The regular block is urgent-only and the endorser block optimistic-only, so
 -- the summary just counts each block.
@@ -202,7 +257,7 @@ summaryCountsUrgentRbOptimisticEb = do
         lanesOf
           [ticket 1 "u1", ticket 2 "u2"]
           [ticket 3 "o1", ticket 4 "o2", ticket 5 "o3"]
-      summary = summariseForgeSelection (selectForForge (sz 4) (Just (sz 10)) lanes)
+      summary = summariseForgeSelection emptyPoolFill (selectForForge (sz 4) (Just (sz 10)) lanes)
   unLaneTxCount (urgentInRegularBlock summary) @?= 2
   unLaneTxCount (optimisticInEndorserBlock summary) @?= 3
 
@@ -210,7 +265,7 @@ prop_summaryMatchesSelection :: Property
 prop_summaryMatchesSelection =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
     let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
-        summary = summariseForgeSelection sel
+        summary = summariseForgeSelection emptyPoolFill sel
      in unLaneTxCount (urgentInRegularBlock summary) == length (forgeRegularBlockTxs sel)
           && unLaneTxCount (optimisticInEndorserBlock summary) == length (forgeEndorserBlockTxs sel)
 
@@ -234,3 +289,15 @@ logicalOrderIsUrgentThenOptimistic = do
           [ticket 1 "a", ticket 3 "c"]
           [ticket 2 "b", ticket 4 "d"]
   labels (orderedLaneTickets lanes) @?= ["a", "b", "c", "d"]
+
+-- | The diffusion-time budget is split asymmetrically on purpose: urgent keeps
+-- a SHORT window (time-sensitive traffic must not queue for hours) while the
+-- patient lane buffers several endorser blocks' worth. A regression to an even
+-- or shared split silently reopens the priority inversion measured live: a
+-- deep patient backlog starving urgent admission.
+timeBudgetSplitsAsymmetrically :: Assertion
+timeBudgetSplitsAsymmetrically = do
+  laneTimeoutCapacity UrgentLane 18 @?= 2
+  laneTimeoutCapacity OptimisticLane 18 @?= 16
+  -- nothing is lost or double-counted: the two shares are the whole budget
+  laneTimeoutCapacity UrgentLane 18 + laneTimeoutCapacity OptimisticLane 18 @?= 18
