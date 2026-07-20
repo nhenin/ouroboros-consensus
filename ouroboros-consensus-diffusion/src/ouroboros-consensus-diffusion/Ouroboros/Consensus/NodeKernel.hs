@@ -1021,7 +1021,15 @@ forkBlockForging IS{..} (MkBlockForging blockForgingM) =
 
           let rbCap = blockCapacityTxMeasure (configLedger cfg) tickedLedgerState
               mayEbCap = ebCapacityTxMeasure (configLedger cfg) tickedLedgerState
-              (rbTxs, ebTxs, txssz, laneSummary) = snapshotTakeForForge mempoolSnapshot rbCap mayEbCap
+              -- Feeds the endorser-block announcement age escape: ranking
+              -- blocks since the last EB announcement, from the chain state
+              -- this block extends.
+              rbsSinceEbAnn =
+                chainDepStateRbsSinceEbAnnouncement
+                  (Proxy @(BlockProtocol blk))
+                  (headerStateChainDep (headerState unticked))
+              (rbTxs, ebTxs, txssz, laneSummary) =
+                snapshotTakeForForge mempoolSnapshot rbCap mayEbCap rbsSinceEbAnn
           -- NB respect the capacity of the ledger state we're extending,
           -- which is /not/ 'snapshotLedgerState'
 

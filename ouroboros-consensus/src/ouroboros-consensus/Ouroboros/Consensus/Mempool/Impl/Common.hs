@@ -59,6 +59,7 @@ import Data.Bifunctor (second)
 import qualified Data.Foldable as Foldable
 import qualified Data.List.NonEmpty as NE
 import Data.Set (Set)
+import Data.Word (Word64)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Typeable
@@ -701,18 +702,19 @@ snapshotFromIS is =
   implSnapshotTake is' limit =
     (rbTxs, rbSize)
    where
-    (rbTxs, _ebTxs, rbSize, _laneSummary) = implSnapshotTakeForForge is' limit Nothing
+    (rbTxs, _ebTxs, rbSize, _laneSummary) = implSnapshotTakeForForge is' limit Nothing 0
 
   implSnapshotTakeForForge ::
     InternalState blk ->
     TxMeasure blk ->
     Maybe (TxMeasure blk) ->
+    Word64 ->
     ( [Validated (GenTx blk)]
     , [Validated (GenTx blk)]
     , TxMeasureWithDiffTime blk
     , ForgeLaneSummary
     )
-  implSnapshotTakeForForge IS{isMempoolLanes, isLaneCapacities} rbLimit mayEbLimit =
+  implSnapshotTakeForForge IS{isMempoolLanes, isLaneCapacities} rbLimit mayEbLimit rbsSinceEbAnnouncement =
     ( toValidatedTxs forgeRegularBlockTxs
     , toValidatedTxs forgeEndorserBlockTxs
     , forgeRegularBlockSize
@@ -727,6 +729,7 @@ snapshotFromIS is =
         selectForForge
           (MkTxMeasureWithDiffTime rbLimit InfiniteDiffTimeMeasure)
           (MkTxMeasureWithDiffTime <$> mayEbLimit <*> pure InfiniteDiffTimeMeasure)
+          rbsSinceEbAnnouncement
           isMempoolLanes
 
     -- The pool view: where each lane stands against its admission

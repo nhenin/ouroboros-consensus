@@ -45,6 +45,8 @@ tests =
         , testCase "endorser block is withheld below the min-fill threshold" endorserBlockWithheldBelowMinFill
         , testCase "endorser block issues exactly on the min-fill threshold" endorserBlockIssuesOnMinFill
         , testProperty "min-fill: withheld exactly when worth less than half a regular block" prop_minFillWithholding
+        , testCase "age escape: a below-threshold endorser block issues after K ranking blocks" endorserBlockIssuesBelowMinFillOnAgeEscape
+        , testCase "age escape: an empty lane still issues nothing" ageEscapeIssuesNothingFromAnEmptyLane
         ]
     , testGroup
         "summariseForgeSelection"
@@ -117,7 +119,7 @@ regularBlockUrgentEndorserOptimistic = do
         lanesOf
           [ticket 1 "u1", ticket 2 "u2"]
           [ticket 3 "o1", ticket 4 "o2", ticket 5 "o3"]
-      sel = selectForForge (sz 4) (Just (sz 10)) lanes
+      sel = selectForForge (sz 4) (Just (sz 10)) 0 lanes
   labels (forgeRegularBlockTxs sel) @?= ["u1", "u2"]
   labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2", "o3"]
   bytes (forgeRegularBlockSize sel) @?= 2
@@ -130,7 +132,7 @@ regularBlockTakesUrgentWithinLimit = do
         lanesOf
           [ticket 1 "u1", ticket 2 "u2", ticket 3 "u3"]
           [ticket 4 "o1", ticket 5 "o2"]
-      sel = selectForForge (sz 2) (Just (sz 10)) lanes
+      sel = selectForForge (sz 2) (Just (sz 10)) 0 lanes
   labels (forgeRegularBlockTxs sel) @?= ["u1", "u2"]
   labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2"]
 
@@ -141,7 +143,7 @@ endorserBlockTakesOptimisticWithinLimit = do
         lanesOf
           [ticket 1 "u1"]
           [ticket 2 "o1", ticket 3 "o2", ticket 4 "o3", ticket 5 "o4"]
-      sel = selectForForge (sz 1) (Just (sz 3)) lanes
+      sel = selectForForge (sz 1) (Just (sz 3)) 0 lanes
   labels (forgeRegularBlockTxs sel) @?= ["u1"]
   labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2", "o3"]
 
@@ -150,7 +152,7 @@ endorserBlockTakesOptimisticWithinLimit = do
 endorserBlockIsEmptyWithoutCapacity :: Assertion
 endorserBlockIsEmptyWithoutCapacity = do
   let lanes = lanesOf [ticket 1 "u1"] [ticket 2 "o1", ticket 3 "o2"]
-      sel = selectForForge (sz 10) Nothing lanes
+      sel = selectForForge (sz 10) Nothing 0 lanes
   labels (forgeRegularBlockTxs sel) @?= ["u1"]
   labels (forgeEndorserBlockTxs sel) @?= []
 
@@ -170,7 +172,7 @@ genScenario = do
 prop_regularBlockWithinLimit :: Property
 prop_regularBlockWithinLimit =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
-    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 (mkLanes nu no)
         rbSize = bytes (forgeRegularBlockSize sel)
      in counterexample ("regular-block size " <> show rbSize <> " > limit " <> show rbLimit) $
           rbSize <= rbLimit
@@ -178,19 +180,19 @@ prop_regularBlockWithinLimit =
 prop_regularBlockUrgentOnly :: Property
 prop_regularBlockUrgentOnly =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
-    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 (mkLanes nu no)
      in all ((== UrgentLane) . laneOf) (forgeRegularBlockTxs sel)
 
 prop_endorserBlockOptimisticOnly :: Property
 prop_endorserBlockOptimisticOnly =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
-    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 (mkLanes nu no)
      in all ((== OptimisticLane) . laneOf) (forgeEndorserBlockTxs sel)
 
 prop_blocksAreDisjoint :: Property
 prop_blocksAreDisjoint =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
-    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 (mkLanes nu no)
         selected = labels (forgeRegularBlockTxs sel) <> labels (forgeEndorserBlockTxs sel)
      in nub selected == selected
 
@@ -202,7 +204,7 @@ prop_blocksAreDisjoint =
 endorserBlockWithheldBelowMinFill :: Assertion
 endorserBlockWithheldBelowMinFill = do
   let lanes = mkLanes 1 3
-      sel = selectForForge (sz 8) (Just (sz 10)) lanes
+      sel = selectForForge (sz 8) (Just (sz 10)) 0 lanes
   labels (forgeEndorserBlockTxs sel) @?= []
   forgeEndorserBlockHeld sel @?= True
   -- the withheld txs are pooled, not dropped: the lane still reports them waiting
@@ -212,8 +214,27 @@ endorserBlockWithheldBelowMinFill = do
 endorserBlockIssuesOnMinFill :: Assertion
 endorserBlockIssuesOnMinFill = do
   let lanes = mkLanes 1 4
-      sel = selectForForge (sz 8) (Just (sz 10)) lanes
+      sel = selectForForge (sz 8) (Just (sz 10)) 0 lanes
   labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2", "o3", "o4"]
+  forgeEndorserBlockHeld sel @?= False
+
+-- | The announcement age escape: after 'ebAgeEscapeRbIntervals' ranking
+-- blocks without an EB announcement, a below-threshold endorser block is
+-- issued anyway — the trickle stops pooling.
+endorserBlockIssuesBelowMinFillOnAgeEscape :: Assertion
+endorserBlockIssuesBelowMinFillOnAgeEscape = do
+  let lanes = mkLanes 1 3
+      sel = selectForForge (sz 8) (Just (sz 10)) ebAgeEscapeRbIntervals lanes
+  labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2", "o3"]
+  forgeEndorserBlockHeld sel @?= False
+
+-- | The escape opens the gate; it does not conjure an endorser block from an
+-- empty lane.
+ageEscapeIssuesNothingFromAnEmptyLane :: Assertion
+ageEscapeIssuesNothingFromAnEmptyLane = do
+  let lanes = mkLanes 1 0
+      sel = selectForForge (sz 8) (Just (sz 10)) ebAgeEscapeRbIntervals lanes
+  labels (forgeEndorserBlockTxs sel) @?= []
   forgeEndorserBlockHeld sel @?= False
 
 -- | Withheld exactly when the selection is worth less than |RB|/2 — and the
@@ -221,7 +242,7 @@ endorserBlockIssuesOnMinFill = do
 prop_minFillWithholding :: Property
 prop_minFillWithholding =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
-    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 (mkLanes nu no)
         -- unit-size txs: the would-be endorser block carries min(no, ebLimit) bytes
         ebBytes = maybe 0 (min (fromIntegral no)) mayEbLimit
         worthIssuing = 2 * ebBytes >= rbLimit
@@ -257,14 +278,14 @@ summaryCountsUrgentRbOptimisticEb = do
         lanesOf
           [ticket 1 "u1", ticket 2 "u2"]
           [ticket 3 "o1", ticket 4 "o2", ticket 5 "o3"]
-      summary = summariseForgeSelection emptyPoolFill (selectForForge (sz 4) (Just (sz 10)) lanes)
+      summary = summariseForgeSelection emptyPoolFill (selectForForge (sz 4) (Just (sz 10)) 0 lanes)
   unLaneTxCount (urgentInRegularBlock summary) @?= 2
   unLaneTxCount (optimisticInEndorserBlock summary) @?= 3
 
 prop_summaryMatchesSelection :: Property
 prop_summaryMatchesSelection =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
-    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) (mkLanes nu no)
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 (mkLanes nu no)
         summary = summariseForgeSelection emptyPoolFill sel
      in unLaneTxCount (urgentInRegularBlock summary) == length (forgeRegularBlockTxs sel)
           && unLaneTxCount (optimisticInEndorserBlock summary) == length (forgeEndorserBlockTxs sel)

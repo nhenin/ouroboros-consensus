@@ -49,6 +49,7 @@ module Ouroboros.Consensus.Mempool.API
   ) where
 
 import Data.DerivingVia (InstantiatedAt (..))
+import Data.Word (Word64)
 import qualified Data.List.NonEmpty as NE
 import Data.Measure (Measure)
 import qualified Data.Measure
@@ -446,6 +447,7 @@ data MempoolSnapshot blk = MempoolSnapshot
   , snapshotTakeForForge ::
       TxMeasure blk ->
       Maybe (TxMeasure blk) ->
+      Word64 ->
       ( [Validated (GenTx blk)]
       , [Validated (GenTx blk)]
       , TxMeasureWithDiffTime blk
@@ -453,8 +455,10 @@ data MempoolSnapshot blk = MempoolSnapshot
       )
   -- ^ Select transactions for a regular block and, when supported, a Leios
   -- endorser block. The regular block selection is urgent-first; the endorser
-  -- block selection is optimistic-only. The 'ForgeLaneSummary' reports the
-  -- by-lane composition of the selection, for observability.
+  -- block selection is optimistic-only. The 'Word64' is the number of ranking
+  -- blocks since the last EB announcement (it opens the announcement age
+  -- escape). The 'ForgeLaneSummary' reports the by-lane composition of the
+  -- selection, for observability.
   , snapshotLookupTx :: TicketNo -> Maybe (Validated (GenTx blk))
   -- ^ Get a specific transaction from the mempool snapshot by its ticket
   -- number, if it exists.

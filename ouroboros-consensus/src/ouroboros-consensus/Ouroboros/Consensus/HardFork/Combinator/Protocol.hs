@@ -40,6 +40,7 @@ import Data.SOP.Index
 import qualified Data.SOP.Match as Match
 import qualified Data.SOP.OptNP as OptNP
 import Data.SOP.Strict
+import Data.Word (Word64)
 import GHC.Generics (Generic)
 import GHC.Stack
 import NoThunks.Class (NoThunks)
@@ -129,6 +130,20 @@ instance CanHardFork xs => ConsensusProtocol (HardForkProtocol xs) where
 
   -- Security parameter must be equal across /all/ eras
   protocolSecurityParam = hardForkConsensusConfigK
+
+  -- Project the current era's counter; eras without Leios report 0.
+  chainDepStateRbsSinceEbAnnouncement _ =
+    hcollapse . hcmap proxySingle rbsOne . State.tip
+   where
+    rbsOne ::
+      forall blk.
+      SingleEraBlock blk =>
+      WrapChainDepState blk ->
+      K Word64 blk
+    rbsOne =
+      K
+        . chainDepStateRbsSinceEbAnnouncement (Proxy @(BlockProtocol blk))
+        . unwrapChainDepState
 
 {-------------------------------------------------------------------------------
   BlockSupportsProtocol

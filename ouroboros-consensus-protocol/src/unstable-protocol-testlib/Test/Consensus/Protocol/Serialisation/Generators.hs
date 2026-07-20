@@ -98,3 +98,4 @@ instance Arbitrary PraosState where
       <*> arbitrary
       <*> arbitrary
       <*> pure SNothing
+      <*> arbitrary

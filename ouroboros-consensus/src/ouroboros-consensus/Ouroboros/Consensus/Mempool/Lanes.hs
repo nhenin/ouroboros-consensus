@@ -33,6 +33,7 @@ module Ouroboros.Consensus.Mempool.Lanes
   , totalLaneCapacity
     -- * Forge selection
   , ForgeSelection (..)
+  , ebAgeEscapeRbIntervals
   , selectForForge
     -- * Forge lane summary
   , LaneTxCount (..)
@@ -51,7 +52,7 @@ import Data.Measure (Measure)
 import qualified Data.Measure as Measure
 import GHC.Generics (Generic)
 import NoThunks.Class
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import Ouroboros.Consensus.Ledger.SupportsMempool
   ( ByteSize32 (..)
   , HasByteSize (..)
@@ -235,15 +236,24 @@ data ForgeSelection sz tx = ForgeSelection
 -- the next round — in the low-traffic case nothing is served later than plain
 -- Praos with dynamic pricing would have served it, because the second half of
 -- the regular block is the price controller's headroom, not free space.
+--
+-- One escape (the CIP's announcement age escape): once
+-- 'ebAgeEscapeRbIntervals' ranking blocks have passed since the last EB
+-- announcement, a below-threshold endorser block may be issued anyway, so a
+-- light trickle cannot pool forever. At ordinary load the threshold is
+-- crossed naturally and the escape never fires.
 selectForForge ::
   (Measure sz, HasByteSize sz) =>
   -- | Regular-block size limit.
   sz ->
   -- | Endorser-block size limit, when the era has one.
   Maybe sz ->
+  -- | Ranking blocks since the last EB announcement (the age escape opens
+  -- at 'ebAgeEscapeRbIntervals').
+  Word64 ->
   MempoolLanes sz tx ->
   ForgeSelection sz tx
-selectForForge rbLimit mayEbLimit MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
+selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
   ForgeSelection
     { forgeRegularBlockTxs = urgentRbTickets
     , forgeEndorserBlockTxs = if endorserBlockWorthIssuing then optimisticEbTickets else []
@@ -268,9 +278,21 @@ selectForForge rbLimit mayEbLimit MempoolLanes{urgentLaneTxs, optimisticLaneTxs}
               takeTicketsWithin ebLimit Measure.zero optimisticWaiting
          in (taken, ebSize)
 
-  endorserBlockWorthIssuing =
+  endorserBlockWorthIssuing = meetsMinFill || ageEscapeOpen
+
+  meetsMinFill =
     2 * unByteSize32 (txMeasureByteSize optimisticEbSize)
       >= unByteSize32 (txMeasureByteSize rbLimit)
+
+  ageEscapeOpen = rbsSinceEbAnnouncement >= ebAgeEscapeRbIntervals
+
+-- | The announcement age escape (the CIP's @K@): an endorser block may be
+-- issued below the min-fill threshold once this many ranking blocks have
+-- passed since the last EB announcement. Bounds the standard lane's batching
+-- wait without reopening the thin-certificate pathology: below-threshold
+-- certificates are structurally limited to one per @K@ intervals.
+ebAgeEscapeRbIntervals :: Word64
+ebAgeEscapeRbIntervals = 10
 
 -- | Take the longest ticket prefix whose cumulative size, starting from @start@,
 -- stays within @limit@. Returns the taken prefix, the remaining tickets, and the

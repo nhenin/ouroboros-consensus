@@ -41,6 +41,7 @@ import Data.Function (on)
 import Data.Kind (Type)
 import Data.Proxy (Proxy)
 import Data.Typeable (Typeable)
+import Data.Word (Word64)
 import GHC.Generics (Generic)
 import GHC.Stack
 import NoThunks.Class (NoThunks)
@@ -203,6 +204,14 @@ class
 
   -- | We require that protocols support a @k@ security parameter
   protocolSecurityParam :: ConsensusConfig p -> SecurityParam
+
+  -- | Ranking blocks applied to this chain since the last header that
+  -- carried a Leios endorser-block announcement. Feeds the announcement age
+  -- escape at forge time: below the min-fill threshold an endorser block may
+  -- still be issued once enough ranking blocks have passed. Protocols
+  -- without Leios never announce; the default @0@ keeps the escape closed.
+  chainDepStateRbsSinceEbAnnouncement :: proxy p -> ChainDepState p -> Word64
+  chainDepStateRbsSinceEbAnnouncement _ _ = 0
 
 -- | Translate across protocols
 class TranslateProto protoFrom protoTo where

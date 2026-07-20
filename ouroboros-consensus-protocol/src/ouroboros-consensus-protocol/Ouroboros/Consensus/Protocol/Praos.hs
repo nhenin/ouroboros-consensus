@@ -296,6 +296,10 @@ data PraosState = PraosState
   -- the Dijkstra-era CardanoBlock reads this to look up the EB closure
   -- that a certifying block's 'LeiosCert' refers to; only the
   -- immediately-previous announcement is ever certified.
+  , praosStateRbsSinceEbAnnouncement :: !Word64
+  -- ^ Headers applied since the last one that carried an EB announcement;
+  -- resets to zero on an announcement. Kept per header (rollback-safe), it
+  -- feeds the endorser-block announcement age escape at forge time.
   }
   deriving (Generic, Show, Eq)
 
@@ -319,10 +323,11 @@ instance Serialise PraosState where
       , praosStateLabNonce
       , praosStateLastEpochBlockNonce
       , praosStateLeiosAnnouncement
+      , praosStateRbsSinceEbAnnouncement
       } =
-      encodeVersion 1 $
+      encodeVersion 2 $
         mconcat
-          [ CBOR.encodeListLen 9
+          [ CBOR.encodeListLen 10
           , toCBOR praosStateLastSlot
           , toCBOR praosStateOCertCounters
           , toCBOR praosStateEvolvingNonce
@@ -332,12 +337,14 @@ instance Serialise PraosState where
           , toCBOR praosStateLabNonce
           , toCBOR praosStateLastEpochBlockNonce
           , toCBOR praosStateLeiosAnnouncement
+          , toCBOR praosStateRbsSinceEbAnnouncement
           ]
 
   decode =
     decodeVersion
       [ (0, Decode decodePraosStateV0)
       , (1, Decode decodePraosStateV1)
+      , (2, Decode decodePraosStateV2)
       ]
    where
     decodePraosStateV0 = do
@@ -352,10 +359,25 @@ instance Serialise PraosState where
         <*> fromCBOR
         <*> fromCBOR
         <*> pure SNothing
+        <*> pure 0
     decodePraosStateV1 = do
       enforceSize "PraosState" 9
       PraosState
         <$> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> fromCBOR
+        <*> pure 0
+    decodePraosStateV2 = do
+      enforceSize "PraosState" 10
+      PraosState
+        <$> fromCBOR
+        <*> fromCBOR
         <*> fromCBOR
         <*> fromCBOR
         <*> fromCBOR
@@ -427,6 +449,8 @@ instance PraosCrypto c => ConsensusProtocol (Praos c) where
   type ValidateView (Praos c) = PraosValidateView c
 
   protocolSecurityParam = praosSecurityParam . praosParams
+
+  chainDepStateRbsSinceEbAnnouncement _ = praosStateRbsSinceEbAnnouncement
 
   checkIsLeader
     cfg
@@ -545,6 +569,10 @@ instance PraosCrypto c => ConsensusProtocol (Praos c) where
         , praosStateOCertCounters =
             Map.insert hk n $ praosStateOCertCounters cs
         , praosStateLeiosAnnouncement = hbLeiosEbAnnouncement (Views.hvSigned b)
+        , praosStateRbsSinceEbAnnouncement =
+            case hbLeiosEbAnnouncement (Views.hvSigned b) of
+              SJust _ -> 0
+              SNothing -> praosStateRbsSinceEbAnnouncement cs + 1
         }
      where
       epochInfoWithErr =
@@ -801,6 +829,7 @@ instance TranslateProto (TPraos c) (Praos c) where
       , praosStateLabNonce = csLabNonce
       , praosStateLastEpochBlockNonce = SL.ticknStatePrevHashNonce csTickn
       , praosStateLeiosAnnouncement = SNothing
+      , praosStateRbsSinceEbAnnouncement = 0
       }
    where
     SL.ChainDepState{SL.csProtocol, SL.csTickn, SL.csLabNonce} =
