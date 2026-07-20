@@ -313,6 +313,13 @@ applyShelleyTx cfg wti slot (ShelleyTx _ tx) st0 = do
       innerSt :: SL.NewEpochState era
       innerSt = tickedShelleyLedgerState st1
 
+  -- Node-policy admission headroom (dynamic pricing): refuse at the door a
+  -- bid that cannot survive one worst-case price step. Block validation and
+  -- re-validation stay on the current quote (see reapplyShelleyTx).
+  case admissionTxPrice innerSt tx of
+    Just err -> throwError err
+    Nothing -> pure ()
+
   (mempoolState', vtx) <-
     applyShelleyBasedTx
       (shelleyLedgerGlobals cfg)

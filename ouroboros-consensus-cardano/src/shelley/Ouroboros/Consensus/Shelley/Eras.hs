@@ -52,7 +52,7 @@ import qualified Cardano.Ledger.Conway.Rules as SL
   )
 import qualified Cardano.Ledger.Conway.State as CG
 import Cardano.Ledger.Dijkstra (ApplyTxError (DijkstraApplyTxError), DijkstraEra)
-import Cardano.Ledger.Dijkstra.Rules (recheckBidCoversQuote)
+import Cardano.Ledger.Dijkstra.Rules (admissionBidCoversQuote, recheckBidCoversQuote)
 import qualified Cardano.Ledger.Dijkstra.Rules as Dijkstra
 import qualified Cardano.Ledger.Dijkstra.Rules as SL
   ( DijkstraLedgerPredFailure (..)
@@ -148,6 +148,17 @@ class
     Maybe (SL.ApplyTxError era)
   recheckTxPrice _ _ = Nothing
 
+  -- | Admission-side headroom (node policy): the bid must cover the quote
+  -- one worst-case controller step ahead, so a transaction that cannot
+  -- survive a single adverse price update is refused at the door instead of
+  -- queueing until it goes stale. Only admission uses this; re-validation
+  -- ('recheckTxPrice') and block validation stay on the current quote.
+  admissionTxPrice ::
+    SL.NewEpochState era ->
+    Core.Tx TopTx era ->
+    Maybe (SL.ApplyTxError era)
+  admissionTxPrice _ _ = Nothing
+
   mkEraMkMempoolApplyTxError ::
     proxy era -> Maybe (Text -> SL.ApplyTxError era)
 
@@ -234,6 +245,13 @@ instance ShelleyBasedEra DijkstraEra where
   recheckTxPrice nes tx =
     DijkstraApplyTxError . pure . Core.injectFailure
       <$> recheckBidCoversQuote pp utxoState tx
+   where
+    utxoState = SL.lsUTxOState (SL.esLState (SL.nesEs nes))
+    pp = SL.nesEs nes ^. SL.curPParamsEpochStateL
+
+  admissionTxPrice nes tx =
+    DijkstraApplyTxError . pure . Core.injectFailure
+      <$> admissionBidCoversQuote pp utxoState tx
    where
     utxoState = SL.lsUTxOState (SL.esLState (SL.nesEs nes))
     pp = SL.nesEs nes ^. SL.curPParamsEpochStateL
