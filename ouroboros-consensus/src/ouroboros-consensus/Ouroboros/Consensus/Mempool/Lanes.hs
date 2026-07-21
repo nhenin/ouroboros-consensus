@@ -48,6 +48,7 @@ module Ouroboros.Consensus.Mempool.Lanes
 import Data.Time.Clock (DiffTime)
 import qualified Data.Foldable as Foldable
 import Data.List (sortOn)
+import qualified Data.Set as Set
 import Data.Measure (Measure)
 import qualified Data.Measure as Measure
 import GHC.Generics (Generic)
@@ -203,7 +204,13 @@ data ForgeSelection sz tx = ForgeSelection
   { forgeRegularBlockTxs :: ![TxTicket sz tx]
   -- ^ Transactions for the regular block (urgent only).
   , forgeEndorserBlockTxs :: ![TxTicket sz tx]
-  -- ^ Transactions for the endorser block (optimistic only).
+  -- ^ Transactions for the endorser block: the arrival-order (ticket) merge
+  -- of the urgent remainder — what the regular block did not take — and the
+  -- optimistic lane (the CIP: endorser blocks are open to both lanes, FIFO
+  -- over the canonical queue).
+  , forgeUrgentInEndorserBlock :: !Int
+  -- ^ How many of 'forgeEndorserBlockTxs' are urgent riders. They settle at
+  -- the optimistic quote (the ledger's rb-only premium scope).
   , forgeRegularBlockSize :: !sz
   -- ^ Size consumed by 'forgeRegularBlockTxs'.
   , forgeUrgentWaiting :: !Int
@@ -218,17 +225,20 @@ data ForgeSelection sz tx = ForgeSelection
   }
 
 -- | Pick the transactions for the next block from the lanes, following the
--- dynamic-pricing forge policy — each lane maps to exactly one block:
+-- dynamic-pricing forge policy:
 --
---   * the regular block takes the urgent lane only (urgent is RB-only), up to
---     the RB size limit;
---   * the endorser block, when the era provides one (@mayEbLimit@), takes the
---     optimistic lane, up to the EB size limit.
+--   * the regular block takes the urgent lane only (the reservation rule:
+--     ranking blocks are urgent-only), up to the RB size limit;
+--   * the endorser block, when the era provides one (@mayEbLimit@), takes
+--     the arrival-order merge of the urgent REMAINDER and the optimistic
+--     lane (the CIP: endorser blocks are open to both lanes, FIFO over the
+--     canonical queue), up to the EB size limit. Urgent riders settle at
+--     the optimistic quote (the ledger's rb-only premium scope).
 --
--- The two blocks are disjoint by construction: an optimistic transaction never
--- lands in the regular block, so it is always applied after every urgent one (on
--- linear-Leios the endorser block applies later, at certification). Without an
--- endorser block the optimistic lane is simply not forged this round.
+-- The two blocks are disjoint by construction: the endorser block draws the
+-- urgent lane only from what the regular block left behind. An optimistic
+-- transaction never lands in the regular block. Without an endorser block
+-- the optimistic lane is simply not forged this round.
 --
 -- An endorser block is only issued when it is worth certifying: at least half
 -- a regular block full (Giorgos's min-fill rule, |RB|/2 in bytes). Below that
@@ -251,37 +261,56 @@ selectForForge ::
   -- | Ranking blocks since the last EB announcement (the age escape opens
   -- at 'ebAgeEscapeRbIntervals').
   Word64 ->
+  -- | Endorser block open to urgent riders (the CIP's FIFO merge). Keep
+  -- False in production until announced-EB transactions are stripped from
+  -- every node's mempool on closure download: a rider re-selected by
+  -- another node's ranking block before the certificate applies would make
+  -- the certified batch unappliable, and with one EB in flight that stalls
+  -- the patient lane for good.
+  Bool ->
   MempoolLanes sz tx ->
   ForgeSelection sz tx
-selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
+selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement ridersEnabled MempoolLanes{urgentLaneTxs, optimisticLaneTxs} =
   ForgeSelection
     { forgeRegularBlockTxs = urgentRbTickets
-    , forgeEndorserBlockTxs = if endorserBlockWorthIssuing then optimisticEbTickets else []
+    , forgeEndorserBlockTxs = if endorserBlockWorthIssuing then ebTickets else []
+    , forgeUrgentInEndorserBlock = if endorserBlockWorthIssuing then ebUrgentCount else 0
     , forgeRegularBlockSize = urgentRbSize
     , forgeUrgentWaiting = length urgentWaiting
     , forgeOptimisticWaiting = length optimisticWaiting
     , forgeEndorserBlockHeld =
-        not endorserBlockWorthIssuing && not (null optimisticEbTickets)
+        not endorserBlockWorthIssuing && not (null ebTickets)
     }
  where
   urgentWaiting = TxSeq.toList urgentLaneTxs
   optimisticWaiting = TxSeq.toList optimisticLaneTxs
 
-  (urgentRbTickets, _urgentRest, urgentRbSize) =
+  (urgentRbTickets, urgentRest, urgentRbSize) =
     takeTicketsWithin rbLimit Measure.zero urgentWaiting
 
-  (optimisticEbTickets, optimisticEbSize) =
+  -- True arrival order across both lanes: tickets come from one global
+  -- counter, and both inputs are ticket-ascending, so the sort is a cheap
+  -- two-run merge.
+  ebCandidates
+    | ridersEnabled = sortOn txTicketNo (urgentRest <> optimisticWaiting)
+    | otherwise = optimisticWaiting
+
+  (ebTickets, ebSize) =
     case mayEbLimit of
       Nothing -> ([], Measure.zero)
       Just ebLimit ->
-        let (taken, _rest, ebSize) =
-              takeTicketsWithin ebLimit Measure.zero optimisticWaiting
-         in (taken, ebSize)
+        let (taken, _rest, size) =
+              takeTicketsWithin ebLimit Measure.zero ebCandidates
+         in (taken, size)
+
+  urgentRestTicketNos = Set.fromList (map txTicketNo urgentRest)
+  ebUrgentCount =
+    length (filter ((`Set.member` urgentRestTicketNos) . txTicketNo) ebTickets)
 
   endorserBlockWorthIssuing = meetsMinFill || ageEscapeOpen
 
   meetsMinFill =
-    2 * unByteSize32 (txMeasureByteSize optimisticEbSize)
+    2 * unByteSize32 (txMeasureByteSize ebSize)
       >= unByteSize32 (txMeasureByteSize rbLimit)
 
   ageEscapeOpen = rbsSinceEbAnnouncement >= ebAgeEscapeRbIntervals
@@ -365,11 +394,15 @@ data ForgeLaneSummary = ForgeLaneSummary
   -- ^ Urgent txs in the regular block (the regular block is urgent-only).
   , optimisticInEndorserBlock :: !LaneTxCount
   -- ^ Optimistic txs carried by the endorser block.
+  , urgentInEndorserBlock :: !LaneTxCount
+  -- ^ Urgent riders carried by the endorser block — the urgent remainder
+  -- the regular block did not take, settling at the optimistic quote.
   , urgentBytesInRegularBlock :: !LaneByteCount
   -- ^ Bytes the urgent txs occupy in the regular block. Capacity is a byte
   -- budget, so this — not the tx count — is the block's true fullness.
   , optimisticBytesInEndorserBlock :: !LaneByteCount
-  -- ^ Bytes the optimistic txs occupy in the endorser block.
+  -- ^ Bytes the WHOLE endorser block occupies — riders included: the
+  -- block's true physical fullness, not a per-lane split.
   , urgentWaiting :: !LaneTxCount
   -- ^ Urgent txs still waiting in the lane at forge time (the queue depth).
   , optimisticWaiting :: !LaneTxCount
@@ -384,9 +417,10 @@ data ForgeLaneSummary = ForgeLaneSummary
 
 -- | Summarise a forge selection by lane.
 --
--- Both blocks are single-lane by policy (regular = urgent, endorser =
--- optimistic), so each forged count is just that block's size — no classifier
--- needed. The waiting counts are the whole lane at forge time (queue depth).
+-- The regular block is single-lane by policy (urgent only). The endorser
+-- block is a FIFO merge: its total splits into optimistic transactions and
+-- urgent riders. The waiting counts are the whole lane at forge time
+-- (queue depth).
 summariseForgeSelection ::
   HasByteSize sz =>
   LanePoolFill ->
@@ -397,13 +431,16 @@ summariseForgeSelection
   ForgeSelection
     { forgeRegularBlockTxs
     , forgeEndorserBlockTxs
+    , forgeUrgentInEndorserBlock
     , forgeUrgentWaiting
     , forgeOptimisticWaiting
     , forgeEndorserBlockHeld
     } =
     ForgeLaneSummary
       { urgentInRegularBlock = LaneTxCount (length forgeRegularBlockTxs)
-      , optimisticInEndorserBlock = LaneTxCount (length forgeEndorserBlockTxs)
+      , optimisticInEndorserBlock =
+          LaneTxCount (length forgeEndorserBlockTxs - forgeUrgentInEndorserBlock)
+      , urgentInEndorserBlock = LaneTxCount forgeUrgentInEndorserBlock
       , urgentBytesInRegularBlock = ticketBytes forgeRegularBlockTxs
       , optimisticBytesInEndorserBlock = ticketBytes forgeEndorserBlockTxs
       , urgentWaiting = LaneTxCount forgeUrgentWaiting
@@ -431,6 +468,8 @@ renderForgeLaneSummary summary =
     <> show (unLaneByteCount (optimisticBytesInEndorserBlock summary))
     <> ", ebHeld="
     <> (if endorserBlockHeld summary then "true" else "false")
+    <> ", EB urgent="
+    <> show (unLaneTxCount (urgentInEndorserBlock summary))
 
 -- | A compact one-line rendering of the per-lane queue depth at forge time.
 renderForgeQueueSummary :: ForgeLaneSummary -> String

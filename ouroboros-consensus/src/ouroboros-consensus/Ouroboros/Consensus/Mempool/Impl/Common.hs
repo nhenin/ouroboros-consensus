@@ -730,6 +730,9 @@ snapshotFromIS is =
           (MkTxMeasureWithDiffTime rbLimit InfiniteDiffTimeMeasure)
           (MkTxMeasureWithDiffTime <$> mayEbLimit <*> pure InfiniteDiffTimeMeasure)
           rbsSinceEbAnnouncement
+          -- Riders stay off until the closure-completion mempool strip
+          -- lands (see 'selectForForge').
+          False
           isMempoolLanes
 
     -- The pool view: where each lane stands against its admission
