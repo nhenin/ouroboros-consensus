@@ -49,6 +49,7 @@ import qualified Data.Measure
 import Data.Text (Text)
 import Data.Word (Word32)
 import GHC.Stack (HasCallStack)
+import LeiosDemoTxHash (TxHash)
 import NoThunks.Class
 import Numeric.Natural
 import Ouroboros.Consensus.Block.Abstract
@@ -252,6 +253,14 @@ class
     TickedLedgerState blk mk ->
     Text ->
     Maybe (ApplyTxErr blk)
+
+  -- | The hash by which a Leios endorser block refers to this transaction
+  -- (the hash of its wire bytes). The mempool uses it to recognise an
+  -- announced endorser block's transactions, so they can be removed once
+  -- the block's contents are known (see "LeiosMempoolStrip"). 'Nothing'
+  -- for block types that never appear in an endorser block.
+  txLeiosHash :: GenTx blk -> Maybe TxHash
+  txLeiosHash _ = Nothing
 
 -- | Value of 'mkMempoolApplyTxError' when the block type can never
 -- construct the ledger error

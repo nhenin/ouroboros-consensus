@@ -730,9 +730,11 @@ snapshotFromIS is =
           (MkTxMeasureWithDiffTime rbLimit InfiniteDiffTimeMeasure)
           (MkTxMeasureWithDiffTime <$> mayEbLimit <*> pure InfiniteDiffTimeMeasure)
           rbsSinceEbAnnouncement
-          -- Riders stay off until the closure-completion mempool strip
-          -- lands (see 'selectForForge').
-          False
+          -- Riders are on: the mempool strip ("LeiosMempoolStrip")
+          -- removes an announced EB's transactions from every node's
+          -- mempool, so a rider is not re-selected by a later ranking
+          -- block (see 'selectForForge').
+          True
           isMempoolLanes
 
     -- The pool view: where each lane stands against its admission

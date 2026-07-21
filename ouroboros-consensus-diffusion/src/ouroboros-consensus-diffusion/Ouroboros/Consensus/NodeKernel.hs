@@ -82,6 +82,7 @@ import LeiosStagingArea
   , StagedCertRB (..)
   , newLeiosStagingArea
   )
+import LeiosMempoolStrip (runLeiosMempoolStrip)
 import LeiosVoteState (LeiosVoteState (..), newLeiosVoteState)
 import LeiosVoting (getLeiosCommittee, runLeiosVoting)
 import Ouroboros.Consensus.Block hiding (blockMatchesHeader)
@@ -644,6 +645,16 @@ initNodeKernel
           leiosDB
           leiosVoteState
           (topLevelConfigVotingKey cfg)
+
+    -- The Leios mempool strip: once an announced EB's contents are known
+    -- locally, remove them from the mempool so no later RB carries them a
+    -- second time (see "LeiosMempoolStrip").
+    void $
+      forkLinkedThread registry "NodeKernel.leiosMempoolStrip" $
+        runLeiosMempoolStrip
+          (leiosKernelTracer tracers)
+          leiosDB
+          mempool
 
     return
       NodeKernel

@@ -245,6 +245,12 @@ instance
       . getOneEraValidatedGenTx
       . getHardForkValidatedGenTx
 
+  txLeiosHash =
+    hcollapse
+      . hcmap proxySingle (K . txLeiosHash)
+      . getOneEraGenTx
+      . getHardForkGenTx
+
   getTransactionKeySets (HardForkGenTx (OneEraGenTx ns)) =
     hcollapse $
       hcimap proxySingle f ns

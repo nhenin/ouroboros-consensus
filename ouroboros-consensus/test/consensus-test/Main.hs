@@ -27,6 +27,7 @@ import qualified Test.Consensus.Util.Versioned (tests)
 import qualified Test.LeiosDemoDb (tests)
 import qualified Test.LeiosDemoLogic (tests)
 import qualified Test.LeiosDemoTypes (tests)
+import qualified Test.LeiosMempoolStrip (tests)
 import qualified Test.LeiosStagingArea (tests)
 import qualified Test.LeiosVoteState (tests)
 import Test.Tasty
@@ -86,5 +87,6 @@ tests =
         , Test.LeiosDemoLogic.tests
         , Test.LeiosStagingArea.tests
         , Test.LeiosVoteState.tests
+        , Test.LeiosMempoolStrip.tests
         ]
     ]

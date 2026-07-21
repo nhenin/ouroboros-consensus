@@ -15,7 +15,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# OPTIONS_GHC -Wno-partial-fields #-}
 
-module LeiosDemoTypes (module LeiosDemoTypes) where
+module LeiosDemoTypes (module LeiosDemoTypes, module LeiosDemoTxHash) where
 
 import Cardano.Binary
   ( Decoder
@@ -42,7 +42,7 @@ import qualified Cardano.Crypto.Hash as Hash
 import Cardano.Crypto.Util (SignableRepresentation (..))
 import Cardano.Ledger.Binary (DecCBOR, EncCBOR)
 import Cardano.Ledger.Core (EraTx, Tx, TxLevel (TopTx))
-import Cardano.Prelude (NFData, NonEmpty, toList, toString, (&))
+import Cardano.Prelude (NonEmpty, toList, toString, (&))
 import Cardano.Slotting.Slot (SlotNo (SlotNo))
 import Codec.Serialise (Serialise, decode, encode)
 import Control.Concurrent.Class.MonadMVar (MVar)
@@ -78,6 +78,7 @@ import LeiosDemoOnlyTestFetch (LeiosFetch, Message (..))
 import qualified LeiosDemoOnlyTestFetch as LeiosFetch
 import LeiosDemoOnlyTestNotify (LeiosNotify, Message (..))
 import qualified LeiosDemoOnlyTestNotify as LeiosNotify
+import LeiosDemoTxHash
 import qualified Numeric
 import Ouroboros.Consensus.Ledger.SupportsMempool
   ( ByteSize32 (..)
@@ -112,16 +113,6 @@ decodeEbHash = MkEbHash <$> CBOR.decodeBytes
 
 prettyEbHash :: EbHash -> String
 prettyEbHash (MkEbHash bytes) = BS8.unpack (BS16.encode bytes)
-
-newtype TxHash = MkTxHash ByteString
-  deriving stock (Eq, Ord, Generic)
-  deriving anyclass (NFData, NoThunks)
-
-instance Show TxHash where
-  show = prettyTxHash
-
-prettyTxHash :: TxHash -> String
-prettyTxHash (MkTxHash bytes) = BS8.unpack (BS16.encode bytes)
 
 -- | Uniquely identifies an endorser block in Leios. Could use 'Block SlotNo
 -- EbHash' eventually, but a dedicated type is better to explore.
@@ -480,6 +471,16 @@ newtype LeiosCertificate = LeiosCertificate
 trustNoVerifyLeiosCertificate :: LeiosPoint -> LeiosCertificate
 trustNoVerifyLeiosCertificate = LeiosCertificate
 
+-- | The hash by which an endorser block refers to a ledger transaction:
+-- the hash of the transaction's serialised bytes, exactly the bytes its
+-- closure carries on the wire. The download side recomputes the same hash
+-- from those bytes ('hashLeiosTx'), and the mempool uses it to recognise
+-- an announced endorser block's transactions
+-- ('Ouroboros.Consensus.Ledger.SupportsMempool.txLeiosHash').
+hashLeiosEraTx :: EraTx era => Tx TopTx era -> TxHash
+hashLeiosEraTx =
+  MkTxHash . Hash.hashToBytes . Hash.hashWithSerialiser @HASH toCBOR
+
 forgeLeiosEb :: EraTx era => SlotNo -> NonEmpty (Tx TopTx era) -> ForgedLeiosEb
 forgeLeiosEb slot txs =
   ForgedLeiosEb{point, body, txClosure}
@@ -497,11 +498,8 @@ forgeLeiosEb slot txs =
       & map (\(hash, _, bytes) -> (hash, bytes))
       & toList
 
-  hashTx =
-    MkTxHash . Hash.hashToBytes . Hash.hashWithSerialiser @HASH toCBOR
-
   serializedTxs =
-    [ (hashTx tx, byteSize, bytes)
+    [ (hashLeiosEraTx tx, byteSize, bytes)
     | tx <- toList txs
     , let bytes = serialize' tx
     , let byteSize = fromIntegral $ BS.length bytes
@@ -775,6 +773,9 @@ data TraceLeiosKernel
     -- unexpected as the point should have been inserted during announcement handling.
     TraceLeiosBlockPointMissing LeiosPoint
   | TraceLeiosBlockTxsAcquired LeiosPoint
+  | -- | An announced endorser block's transactions were removed from the
+    -- local mempool (see "LeiosMempoolStrip").
+    TraceLeiosMempoolStripped {strippedEbPoint :: LeiosPoint, strippedTxCount :: Int}
   | forall m. (Show m, TxMeasureMetrics m) => TraceLeiosBlockForged
       { slot :: SlotNo
       , eb :: LeiosEb
@@ -844,6 +845,13 @@ traceLeiosKernelToObject = \case
       [ "kind" .= Aeson.String "LeiosBlockTxsAcquired"
       , "ebHash" .= prettyEbHash ebHash
       , "ebSlot" .= ebSlot
+      ]
+  TraceLeiosMempoolStripped{strippedEbPoint = MkLeiosPoint (SlotNo ebSlot) ebHash, strippedTxCount} ->
+    mconcat
+      [ "kind" .= Aeson.String "LeiosMempoolStripped"
+      , "ebHash" .= prettyEbHash ebHash
+      , "ebSlot" .= ebSlot
+      , "txCount" .= strippedTxCount
       ]
   TraceLeiosBlockForged{slot, eb, ebMeasure, mempoolRestMeasure} ->
     mconcat

@@ -107,7 +107,9 @@ library
     LeiosDemoLogic
     LeiosDemoOnlyTestFetch
     LeiosDemoOnlyTestNotify
+    LeiosDemoTxHash
     LeiosDemoTypes
+    LeiosMempoolStrip
     LeiosStagingArea
     LeiosVoteState
     LeiosVoting
@@ -723,6 +725,7 @@ test-suite consensus-test
     Test.LeiosDemoDb
     Test.LeiosDemoLogic
     Test.LeiosDemoTypes
+    Test.LeiosMempoolStrip
     Test.LeiosStagingArea
     Test.LeiosVoteState
 
@@ -1789,6 +1792,25 @@ test-suite cardano-test
     unstable-byron-testlib,
     unstable-cardano-testlib,
     unstable-shelley-testlib,
+
+-- Small on purpose: pins the Leios tx-hash identity the announced-EB
+-- mempool strip stands on, without dragging in the heavy (and currently
+-- unbuildable on this branch) ledger example test libraries.
+test-suite cardano-leios-test
+  import: common-test
+  type: exitcode-stdio-1.0
+  hs-source-dirs: ouroboros-consensus-cardano/test/cardano-leios-test
+  main-is: Main.hs
+  other-modules: Test.Consensus.Cardano.LeiosTxHash
+  build-depends:
+    base,
+    cardano-ledger-api,
+    cardano-ledger-core,
+    cardano-protocol-tpraos,
+    cardano-slotting,
+    ouroboros-consensus:{cardano, ouroboros-consensus, protocol},
+    tasty,
+    tasty-hunit,
 
 library unstable-cardano-tools
   import: common-lib

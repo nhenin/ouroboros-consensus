@@ -261,12 +261,11 @@ selectForForge ::
   -- | Ranking blocks since the last EB announcement (the age escape opens
   -- at 'ebAgeEscapeRbIntervals').
   Word64 ->
-  -- | Endorser block open to urgent riders (the CIP's FIFO merge). Keep
-  -- False in production until announced-EB transactions are stripped from
-  -- every node's mempool on closure download: a rider re-selected by
-  -- another node's ranking block before the certificate applies would make
-  -- the certified batch unappliable, and with one EB in flight that stalls
-  -- the patient lane for good.
+  -- | Endorser block open to urgent riders (the CIP's FIFO merge). Safe
+  -- only with the announced-EB mempool strip running ("LeiosMempoolStrip"):
+  -- a rider re-selected by a later ranking block before the certificate
+  -- applies would make the certified batch unappliable, and with one EB in
+  -- flight that stalls the patient lane for good.
   Bool ->
   MempoolLanes sz tx ->
   ForgeSelection sz tx

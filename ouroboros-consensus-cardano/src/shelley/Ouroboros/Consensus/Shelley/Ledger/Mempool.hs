@@ -213,6 +213,8 @@ instance
   mkMempoolApplyTxError _tlst txt =
     ($ txt) <$> mkEraMkMempoolApplyTxError (Proxy @era)
 
+  txLeiosHash (ShelleyTx _ tx) = Just (Leios.hashLeiosEraTx tx)
+
 mkShelleyTx ::
   forall era proto. ShelleyBasedEra era => Tx TopTx era -> GenTx (ShelleyBlock proto era)
 mkShelleyTx tx = ShelleyTx (txIdTx tx) tx
