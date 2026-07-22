@@ -39,6 +39,7 @@ module Ouroboros.Consensus.Ledger.SupportsMempool
 import Codec.Serialise (Serialise)
 import Control.DeepSeq (NFData)
 import Control.Monad.Except
+import Data.ByteString (ByteString)
 import Data.ByteString.Short (ShortByteString)
 import Data.Coerce (coerce)
 import Data.DerivingVia (InstantiatedAt (..))
@@ -261,6 +262,15 @@ class
   -- for block types that never appear in an endorser block.
   txLeiosHash :: GenTx blk -> Maybe TxHash
   txLeiosHash _ = Nothing
+
+  -- | Decode a transaction from the bytes a Leios endorser-block closure
+  -- stores it as (the transaction's own wire serialisation — the inverse
+  -- of the serialisation behind 'txLeiosHash'). Used to put a superseded
+  -- endorser block's transactions back into the mempool (see
+  -- "LeiosMempoolStrip"). 'Nothing' for block types without Leios, or for
+  -- bytes that do not decode.
+  txFromLeiosBytes :: ByteString -> Maybe (GenTx blk)
+  txFromLeiosBytes _ = Nothing
 
 -- | Value of 'mkMempoolApplyTxError' when the block type can never
 -- construct the ledger error

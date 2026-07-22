@@ -31,6 +31,7 @@ import Control.Monad.Except
 import Data.Functor.Identity
 import Data.Functor.Product
 import Data.Kind (Type)
+import Data.Maybe (catMaybes, listToMaybe)
 import qualified Data.Measure as Measure
 import Data.SOP.BasicFunctors
 import Data.SOP.Constraint
@@ -250,6 +251,24 @@ instance
       . hcmap proxySingle (K . txLeiosHash)
       . getOneEraGenTx
       . getHardForkGenTx
+
+  -- The closure bytes carry no era marker, so try every era's decoder and
+  -- keep the youngest that succeeds — Leios closures only exist in the
+  -- newest era.
+  txFromLeiosBytes bs =
+    listToMaybe
+      . reverse
+      . catMaybes
+      . hcollapse
+      $ hcimap proxySingle decodeOne (hcpure proxySingle (K ()) :: NP (K ()) xs)
+   where
+    decodeOne ::
+      SingleEraBlock x =>
+      Index xs x ->
+      K () x ->
+      K (Maybe (GenTx (HardForkBlock xs))) x
+    decodeOne idx (K ()) =
+      K $ HardForkGenTx . OneEraGenTx . injectNS idx <$> txFromLeiosBytes bs
 
   getTransactionKeySets (HardForkGenTx (OneEraGenTx ns)) =
     hcollapse $

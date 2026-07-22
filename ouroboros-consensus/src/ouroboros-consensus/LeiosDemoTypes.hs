@@ -776,6 +776,11 @@ data TraceLeiosKernel
   | -- | An announced endorser block's transactions were removed from the
     -- local mempool (see "LeiosMempoolStrip").
     TraceLeiosMempoolStripped {strippedEbPoint :: LeiosPoint, strippedTxCount :: Int}
+  | -- | A superseded endorser block's transactions were offered back to the
+    -- local mempool (see "LeiosMempoolStrip"). @readmittedTxCount@ counts
+    -- the transactions the mempool accepted again; a block that had in fact
+    -- certified re-admits none (its transactions are already on-chain).
+    TraceLeiosMempoolReadmitted {readmittedEbPoint :: LeiosPoint, readmittedTxCount :: Int}
   | forall m. (Show m, TxMeasureMetrics m) => TraceLeiosBlockForged
       { slot :: SlotNo
       , eb :: LeiosEb
@@ -852,6 +857,13 @@ traceLeiosKernelToObject = \case
       , "ebHash" .= prettyEbHash ebHash
       , "ebSlot" .= ebSlot
       , "txCount" .= strippedTxCount
+      ]
+  TraceLeiosMempoolReadmitted{readmittedEbPoint = MkLeiosPoint (SlotNo ebSlot) ebHash, readmittedTxCount} ->
+    mconcat
+      [ "kind" .= Aeson.String "LeiosMempoolReadmitted"
+      , "ebHash" .= prettyEbHash ebHash
+      , "ebSlot" .= ebSlot
+      , "txCount" .= readmittedTxCount
       ]
   TraceLeiosBlockForged{slot, eb, ebMeasure, mempoolRestMeasure} ->
     mconcat

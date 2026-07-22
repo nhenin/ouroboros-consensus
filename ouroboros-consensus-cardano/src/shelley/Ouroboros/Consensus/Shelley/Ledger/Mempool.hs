@@ -79,6 +79,7 @@ import Cardano.Ledger.Binary
   , FromCBOR (..)
   , FullByteString (..)
   , ToCBOR (..)
+  , decodeFullAnnotator
   )
 import Cardano.Ledger.Conway (ApplyTxError (ConwayApplyTxError))
 import qualified Cardano.Ledger.Conway.PParams as SL
@@ -111,6 +112,7 @@ import Data.DerivingVia (InstantiatedAt (..))
 import Data.Foldable (toList)
 import Data.Measure (Measure)
 import Data.Typeable (Typeable)
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Validation as V
 import Data.Word (Word32)
 import GHC.Generics (Generic)
@@ -214,6 +216,11 @@ instance
     ($ txt) <$> mkEraMkMempoolApplyTxError (Proxy @era)
 
   txLeiosHash (ShelleyTx _ tx) = Just (Leios.hashLeiosEraTx tx)
+
+  txFromLeiosBytes bs =
+    case decodeFullAnnotator (L.eraProtVerLow @era) "Leios Tx" decCBOR (BL.fromStrict bs) of
+      Left _ -> Nothing
+      Right tx -> Just (mkShelleyTx tx)
 
 mkShelleyTx ::
   forall era proto. ShelleyBasedEra era => Tx TopTx era -> GenTx (ShelleyBlock proto era)

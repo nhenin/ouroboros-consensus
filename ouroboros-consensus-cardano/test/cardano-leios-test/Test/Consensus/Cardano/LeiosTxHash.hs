@@ -22,7 +22,7 @@ import LeiosDemoTypes
   , hashLeiosTx
   , leiosEbBodyItems
   )
-import Ouroboros.Consensus.Ledger.SupportsMempool (GenTx, txLeiosHash)
+import Ouroboros.Consensus.Ledger.SupportsMempool (GenTx, txFromLeiosBytes, txLeiosHash)
 import Ouroboros.Consensus.Protocol.Praos (Praos)
 import Ouroboros.Consensus.Shelley.HFEras ()
 import Ouroboros.Consensus.Shelley.Ledger (ShelleyBlock)
@@ -55,3 +55,6 @@ mempoolForgeAndWireAgree = do
   txLeiosHash gtx @?= Just bodyHash
   -- The download side, hashing the raw wire bytes, lands on it too.
   hashLeiosTx (MkLeiosTx wireBytes) @?= bodyHash
+  -- And the wire bytes decode back to a transaction with that hash — the
+  -- inverse a superseded block's readmission stands on.
+  (txLeiosHash =<< txFromLeiosBytes @DijkstraBlock wireBytes) @?= Just bodyHash
