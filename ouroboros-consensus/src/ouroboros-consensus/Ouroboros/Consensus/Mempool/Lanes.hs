@@ -287,11 +287,21 @@ selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement ridersEnabled MempoolLa
   (urgentRbTickets, urgentRest, urgentRbSize) =
     takeTicketsWithin rbLimit Measure.zero urgentWaiting
 
+  -- The express reserve: one regular block's worth of the urgent remainder
+  -- stays OUT of the endorser block, so the next ranking block is never
+  -- empty while urgent traffic waits. Those held-back transactions keep
+  -- the instant service they are bidding the premium for; only the
+  -- overflow beyond them rides. (A selection-policy choice, not a ledger
+  -- rule: the simulator's recommended construction merges the whole
+  -- remainder — flagged for review.)
+  (_urgentHeldForNextBlock, urgentOverflow, _reserveSize) =
+    takeTicketsWithin rbLimit Measure.zero urgentRest
+
   -- True arrival order across both lanes: tickets come from one global
   -- counter, and both inputs are ticket-ascending, so the sort is a cheap
   -- two-run merge.
   ebCandidates
-    | ridersEnabled = sortOn txTicketNo (urgentRest <> optimisticWaiting)
+    | ridersEnabled = sortOn txTicketNo (urgentOverflow <> optimisticWaiting)
     | otherwise = optimisticWaiting
 
   (ebTickets, ebSize) =
@@ -302,7 +312,7 @@ selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement ridersEnabled MempoolLa
               takeTicketsWithin ebLimit Measure.zero ebCandidates
          in (taken, size)
 
-  urgentRestTicketNos = Set.fromList (map txTicketNo urgentRest)
+  urgentRestTicketNos = Set.fromList (map txTicketNo urgentOverflow)
   ebUrgentCount =
     length (filter ((`Set.member` urgentRestTicketNos) . txTicketNo) ebTickets)
 

@@ -36,12 +36,15 @@ tests =
         "selectForForge"
         [ testCase "regular block is urgent-only; endorser block takes optimistic" regularBlockUrgentEndorserOptimistic
         , testCase "regular block takes urgent up to its size limit" regularBlockTakesUrgentWithinLimit
+        , testCase "one block's worth of the remainder is held for the next regular block" remainderWithinReserveIsHeldBack
+        , testCase "urgent overflow beyond the reserve rides the endorser block" urgentOverflowRidesBeyondTheReserve
         , testCase "endorser block takes optimistic up to its size limit" endorserBlockTakesOptimisticWithinLimit
         , testCase "riders gate off: endorser block stays optimistic-only" ridersGateKeepsEndorserBlockOptimisticOnly
         , testCase "endorser block is empty when the era has no EB capacity" endorserBlockIsEmptyWithoutCapacity
         , testProperty "regular block never exceeds its size limit" prop_regularBlockWithinLimit
         , testProperty "regular block is always urgent-only" prop_regularBlockUrgentOnly
-        , testProperty "endorser block is the FIFO merge of the urgent remainder and the optimistic lane" prop_endorserBlockFifoMerged
+        , testProperty "endorser block is the FIFO merge of the urgent overflow and the optimistic lane" prop_endorserBlockFifoMerged
+        , testProperty "the express reserve holds back exactly one block's worth" prop_expressReserveArithmetic
         , testProperty "no transaction is selected into both blocks" prop_blocksAreDisjoint
         , testCase "endorser block is withheld below the min-fill threshold" endorserBlockWithheldBelowMinFill
         , testCase "endorser block issues exactly on the min-fill threshold" endorserBlockIssuesOnMinFill
@@ -125,9 +128,7 @@ regularBlockUrgentEndorserOptimistic = do
   labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2", "o3"]
   bytes (forgeRegularBlockSize sel) @?= 2
 
--- | The regular block takes the urgent prefix that fits the RB limit; the
--- remainder rides the endorser block as an urgent rider, in arrival order
--- ahead of the optimistic txs that came later (the CIP's FIFO merge).
+-- | The regular block takes the urgent prefix that fits the RB limit.
 regularBlockTakesUrgentWithinLimit :: Assertion
 regularBlockTakesUrgentWithinLimit = do
   let lanes =
@@ -136,7 +137,34 @@ regularBlockTakesUrgentWithinLimit = do
           [ticket 4 "o1", ticket 5 "o2"]
       sel = selectForForge (sz 2) (Just (sz 10)) 0 True lanes
   labels (forgeRegularBlockTxs sel) @?= ["u1", "u2"]
-  labels (forgeEndorserBlockTxs sel) @?= ["u3", "o1", "o2"]
+
+-- | A remainder that fits one block's worth stays OUT of the endorser block:
+-- it is first in line for the next regular block, keeping the express lane
+-- fed (and its instant service sold at the premium).
+remainderWithinReserveIsHeldBack :: Assertion
+remainderWithinReserveIsHeldBack = do
+  let lanes =
+        lanesOf
+          [ticket 1 "u1", ticket 2 "u2", ticket 3 "u3"]
+          [ticket 4 "o1", ticket 5 "o2"]
+      sel = selectForForge (sz 2) (Just (sz 10)) 0 True lanes
+  labels (forgeEndorserBlockTxs sel) @?= ["o1", "o2"]
+  forgeUrgentInEndorserBlock sel @?= 0
+  -- u3 is neither in the regular block nor aboard: it waits for the next one
+  forgeUrgentWaiting sel @?= 3
+
+-- | Only the overflow BEYOND the reserve rides, in arrival order ahead of
+-- optimistic txs that came later (the CIP's FIFO merge).
+urgentOverflowRidesBeyondTheReserve :: Assertion
+urgentOverflowRidesBeyondTheReserve = do
+  let lanes =
+        lanesOf
+          [ticket n ("u" <> show n) | n <- [1 .. 5]]
+          [ticket 6 "o1"]
+      sel = selectForForge (sz 2) (Just (sz 10)) 0 True lanes
+  labels (forgeRegularBlockTxs sel) @?= ["u1", "u2"]
+  -- u3, u4 are the reserve; u5 overflows and rides ahead of o1
+  labels (forgeEndorserBlockTxs sel) @?= ["u5", "o1"]
   forgeUrgentInEndorserBlock sel @?= 1
 
 -- | The endorser block takes the optimistic prefix that fits the EB limit.
@@ -208,6 +236,18 @@ prop_endorserBlockFifoMerged =
           && forgeUrgentInEndorserBlock sel
             == length (filter ((== UrgentLane) . laneOf) (forgeEndorserBlockTxs sel))
 
+prop_expressReserveArithmetic :: Property
+prop_expressReserveArithmetic =
+  forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
+    let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 True (mkLanes nu no)
+        rbTaken = min (fromIntegral nu) rbLimit
+        heldBack = min (fromIntegral nu - rbTaken) rbLimit
+        overflow = fromIntegral nu - rbTaken - heldBack
+        aboard = maybe 0 (min overflow) mayEbLimit
+     in counterexample ("overflow=" <> show overflow) $
+          null (forgeEndorserBlockTxs sel)
+            || fromIntegral (forgeUrgentInEndorserBlock sel) == aboard
+
 prop_blocksAreDisjoint :: Property
 prop_blocksAreDisjoint =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
@@ -263,9 +303,12 @@ prop_minFillWithholding =
   forAll genScenario $ \(nu, no, rbLimit, mayEbLimit) ->
     let sel = selectForForge (sz rbLimit) (sz <$> mayEbLimit) 0 True (mkLanes nu no)
         -- unit-size txs: the would-be endorser block carries the urgent
-        -- remainder plus the optimistic lane, capped at the EB limit
-        urgentRemainder = fromIntegral nu - min (fromIntegral nu) rbLimit
-        ebBytes = maybe 0 (min (urgentRemainder + fromIntegral no)) mayEbLimit
+        -- overflow (beyond one block's worth held in reserve) plus the
+        -- optimistic lane, capped at the EB limit
+        rbTaken = min (fromIntegral nu) rbLimit
+        heldBack = min (fromIntegral nu - rbTaken) rbLimit
+        urgentOverflow = fromIntegral nu - rbTaken - heldBack
+        ebBytes = maybe 0 (min (urgentOverflow + fromIntegral no)) mayEbLimit
         worthIssuing = 2 * ebBytes >= rbLimit
      in counterexample ("ebBytes=" <> show ebBytes <> " rbLimit=" <> show rbLimit) $
           if worthIssuing
@@ -292,13 +335,14 @@ emptyPoolFill =
     }
 
 -- | The summary splits the endorser block into optimistic txs and urgent
--- riders; the regular block stays urgent-only.
+-- riders; the regular block stays urgent-only. Five urgent txs against a
+-- 2-tx block: two forge now, two are the express reserve, one rides.
 summaryCountsUrgentRbOptimisticEb :: Assertion
 summaryCountsUrgentRbOptimisticEb = do
   let lanes =
         lanesOf
-          [ticket 1 "u1", ticket 2 "u2", ticket 3 "u3"]
-          [ticket 4 "o1", ticket 5 "o2", ticket 6 "o3"]
+          [ticket n ("u" <> show n) | n <- [1 .. 5]]
+          [ticket 6 "o1", ticket 7 "o2", ticket 8 "o3"]
       summary = summariseForgeSelection emptyPoolFill (selectForForge (sz 2) (Just (sz 10)) 0 True lanes)
   unLaneTxCount (urgentInRegularBlock summary) @?= 2
   unLaneTxCount (urgentInEndorserBlock summary) @?= 1
