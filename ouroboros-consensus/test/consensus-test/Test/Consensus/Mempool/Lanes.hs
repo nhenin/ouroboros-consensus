@@ -61,7 +61,7 @@ tests =
         "lanes"
         [ testCase "capacities are independent and additive" capacitiesAreIndependentAndAdditive
         , testCase "logical order is urgent then optimistic by ticket" logicalOrderIsUrgentThenOptimistic
-        , testCase "diffusion-time budget splits 1/9 urgent, 8/9 optimistic" timeBudgetSplitsAsymmetrically
+        , testCase "diffusion-time budget splits 1/4 urgent, 3/4 optimistic" timeBudgetSplitsAsymmetrically
         ]
     ]
 
@@ -386,7 +386,7 @@ logicalOrderIsUrgentThenOptimistic = do
 -- deep patient backlog starving urgent admission.
 timeBudgetSplitsAsymmetrically :: Assertion
 timeBudgetSplitsAsymmetrically = do
-  laneTimeoutCapacity UrgentLane 18 @?= 2
-  laneTimeoutCapacity OptimisticLane 18 @?= 16
+  laneTimeoutCapacity UrgentLane 16 @?= 4
+  laneTimeoutCapacity OptimisticLane 16 @?= 12
   -- nothing is lost or double-counted: the two shares are the whole budget
-  laneTimeoutCapacity UrgentLane 18 + laneTimeoutCapacity OptimisticLane 18 @?= 18
+  laneTimeoutCapacity UrgentLane 16 + laneTimeoutCapacity OptimisticLane 16 @?= 16

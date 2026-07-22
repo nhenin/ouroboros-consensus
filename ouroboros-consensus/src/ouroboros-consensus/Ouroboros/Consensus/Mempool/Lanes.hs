@@ -174,14 +174,15 @@ laneCapacityFor = \case
 -- | Each lane owns a share of the mempool's diffusion-time budget. The lanes
 -- are separate markets end to end: a full patient lane must never block
 -- urgent admission (measured live: a deep optimistic backlog starved urgent
--- ingress through the shared budget). The shares are asymmetric on purpose:
--- urgent traffic is time-sensitive, so its pool stays a SHORT window (a
--- minutes-deep urgent queue would defeat the lane's whole point), while the
--- patient lane buffers many endorser blocks' worth of demand — its block
--- drains ~133x more bytes per round.
+-- ingress through the shared budget). The shares are asymmetric on purpose,
+-- but less than they used to be: since the lanes' FIFO merge the endorser
+-- block drains the urgent pool too, so a two-EB urgent pool needs a time
+-- window sized to match — a quarter of the budget keeps the byte cap the
+-- binding one, while the patient lane keeps the lion's share for its many
+-- endorser blocks' worth of buffered demand.
 laneTimeoutCapacity :: MempoolLane -> DiffTime -> DiffTime
-laneTimeoutCapacity UrgentLane total = total / 9
-laneTimeoutCapacity OptimisticLane total = total * 8 / 9
+laneTimeoutCapacity UrgentLane total = total / 4
+laneTimeoutCapacity OptimisticLane total = total * 3 / 4
 
 -- | The combined capacity of both lanes.
 totalLaneCapacity ::
