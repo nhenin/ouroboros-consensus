@@ -83,11 +83,13 @@ computeMempoolLaneCapacities cfg st override =
   )
  where
   -- The lanes buffer for different promises, so their pools are sized
-  -- differently. The URGENT pool stays shallow — a fixed few dozen rounds of
-  -- its own block: time-sensitive traffic that would wait hours has already
-  -- failed its sender, and the diffusion-time window is the real policy
-  -- bound anyway. The capacity override (the operator's knob) sizes only
-  -- the PATIENT pool, which legitimately buffers many endorser blocks.
+  -- differently. The URGENT pool is sized to about ONE endorser block of
+  -- its own regular blocks: since the lanes' FIFO merge, the announced
+  -- endorser block drains the whole urgent pool every round, so the wait
+  -- bound comes from the announcement cadence, not the pool depth — and a
+  -- pool one EB deep is exactly what a single announcement can clear.
+  -- The capacity override (the operator's knob) sizes only the PATIENT
+  -- pool, which legitimately buffers many endorser blocks.
   urgentCapacity =
     stimesMeasure urgentPoolRounds (blockCapacityTxMeasure cfg st)
 
@@ -99,9 +101,11 @@ computeMempoolLaneCapacities cfg st override =
           ebCapacity
           override
 
--- | How many rounds of its own regular block the urgent pool may buffer.
+-- | How many rounds of its own regular block the urgent pool may buffer —
+-- one endorser block's worth (133 x 90,112 B ~ 12 MB), so one announcement
+-- can always take the whole backlog aboard.
 urgentPoolRounds :: Word32
-urgentPoolRounds = 64
+urgentPoolRounds = 133
 
 stimesMeasure :: Measure txMeasure => Word32 -> txMeasure -> txMeasure
 stimesMeasure count one =
