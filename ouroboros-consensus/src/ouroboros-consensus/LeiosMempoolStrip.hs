@@ -176,24 +176,14 @@ runLeiosMempoolStrip tracer leiosDB mempool = do
           >>= go
   go stripStateEmpty
  where
-  -- Offer a probe sample spread across the closure first: strip outcomes
-  -- are per-block, so one accepted transaction proves the block never
-  -- applied and the rest is worth offering too; a fully rejected sample
-  -- means the block certified (or nothing could re-enter at today's
-  -- quotes) and thousands of doomed validations are skipped.
+  -- Offer everything back and let admission arbitrate, one verdict per
+  -- transaction: a block that certified re-admits nothing (inputs already
+  -- spent), a rider whose max fee fell below the climbed quote is refused
+  -- exactly as the eviction rule would have priced it out, and the rest
+  -- re-enter. No sampling shortcut — a spread probe abandons admissible
+  -- transactions whenever the sample happens to draw only priced-out ones.
   offerBack :: [GenTx blk] -> m Int
-  offerBack txs = do
-    let stride = max 1 (length txs `div` probeSize)
-        indexed = zip [0 :: Int ..] txs
-        probe = [tx | (i, tx) <- indexed, i `mod` stride == 0]
-        rest = [tx | (i, tx) <- indexed, i `mod` stride /= 0]
-    accepted <- countAccepted probe
-    if accepted == 0
-      then pure 0
-      else (accepted +) <$> countAccepted rest
-
-  probeSize :: Int
-  probeSize = 10
+  offerBack = countAccepted
 
   countAccepted :: [GenTx blk] -> m Int
   countAccepted [] = pure 0
