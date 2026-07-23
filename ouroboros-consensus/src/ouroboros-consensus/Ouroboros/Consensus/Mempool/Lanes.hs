@@ -290,13 +290,20 @@ selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement ridersEnabled MempoolLa
 
   -- The express reserve: one regular block's worth of the urgent remainder
   -- stays OUT of the endorser block, so the next ranking block is never
-  -- empty while urgent traffic waits. Those held-back transactions keep
-  -- the instant service they are bidding the premium for; only the
-  -- overflow beyond them rides. (A selection-policy choice, not a ledger
-  -- rule: the simulator's recommended construction merges the whole
-  -- remainder — flagged for review.)
-  (_urgentHeldForNextBlock, urgentOverflow, _reserveSize) =
-    takeTicketsWithin rbLimit Measure.zero urgentRest
+  -- empty while urgent traffic waits. The reserve is the NEWEST slice of
+  -- the remainder, never the oldest: tickets are per-node arrival order,
+  -- so a withheld OLD transaction may be the parent of a rider already in
+  -- the endorser block — and the certificate would apply children whose
+  -- parent no later block is guaranteed to carry (seen live: an invalid
+  -- certificate block, a wedged chain). Holding the newest keeps the
+  -- endorser block a dependency-closed prefix: every parent of a rider is
+  -- on chain, in this ranking block, or earlier in the same endorser
+  -- block. (A selection-policy choice, not a ledger rule: the simulator's
+  -- recommended construction merges the whole remainder — flagged for
+  -- review.)
+  (_urgentHeldForNextBlock, overflowNewestFirst, _reserveSize) =
+    takeTicketsWithin rbLimit Measure.zero (reverse urgentRest)
+  urgentOverflow = reverse overflowNewestFirst
 
   -- True arrival order across both lanes: tickets come from one global
   -- counter, and both inputs are ticket-ascending, so the sort is a cheap

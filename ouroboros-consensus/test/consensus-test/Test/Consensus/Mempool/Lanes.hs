@@ -154,7 +154,9 @@ remainderWithinReserveIsHeldBack = do
   forgeUrgentWaiting sel @?= 3
 
 -- | Only the overflow BEYOND the reserve rides, in arrival order ahead of
--- optimistic txs that came later (the CIP's FIFO merge).
+-- optimistic txs that came later (the CIP's FIFO merge). The reserve is the
+-- NEWEST slice of the remainder, so the endorser block stays a
+-- dependency-closed prefix of the arrival order.
 urgentOverflowRidesBeyondTheReserve :: Assertion
 urgentOverflowRidesBeyondTheReserve = do
   let lanes =
@@ -163,8 +165,8 @@ urgentOverflowRidesBeyondTheReserve = do
           [ticket 6 "o1"]
       sel = selectForForge (sz 2) (Just (sz 10)) 0 True lanes
   labels (forgeRegularBlockTxs sel) @?= ["u1", "u2"]
-  -- u3, u4 are the reserve; u5 overflows and rides ahead of o1
-  labels (forgeEndorserBlockTxs sel) @?= ["u5", "o1"]
+  -- u4, u5 are the reserve (the newest); u3 overflows and rides ahead of o1
+  labels (forgeEndorserBlockTxs sel) @?= ["u3", "o1"]
   forgeUrgentInEndorserBlock sel @?= 1
 
 -- | The endorser block takes the optimistic prefix that fits the EB limit.

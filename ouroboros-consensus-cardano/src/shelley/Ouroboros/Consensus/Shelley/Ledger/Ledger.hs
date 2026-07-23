@@ -1046,7 +1046,16 @@ instance
                 pure $
                   blk{shelleyBlockRaw = Core.Block hdr body'}
                where
-                txSeq = toLeiosTxSeq @DijkstraEra announcedEb
+                -- The block's OWN payload applies FIRST, then the certified
+                -- endorser block's cargo. The order is the dependency order:
+                -- admission refuses any child of an in-flight EB transaction,
+                -- so the payload never depends on the cargo — but the cargo
+                -- may spend payload outputs (the express reserve holds the
+                -- oldest urgent backlog for this very block while its
+                -- children ride the endorser block). Replacing the payload
+                -- instead of prepending it silently DROPPED it and orphaned
+                -- those children — an invalid block, a wedged chain.
+                txSeq = (body ^. Core.txSeqBlockBodyL) <> toLeiosTxSeq @DijkstraEra announcedEb
                 body' = body & Core.txSeqBlockBodyL .~ txSeq
    where
     Core.Block hdr body = shelleyBlockRaw blk
@@ -1061,7 +1070,9 @@ instance
           Just eb ->
             pure $ Just blk{shelleyBlockRaw = Core.Block hdr body'}
            where
-            txSeq = toLeiosTxSeq @DijkstraEra eb
+            -- Own payload first, then the certified cargo — see
+            -- 'resolveLeiosBlock' for why the order is the dependency order.
+            txSeq = (body ^. Core.txSeqBlockBodyL) <> toLeiosTxSeq @DijkstraEra eb
             body' =
               DijkstraBlockBodyResolved
                 txSeq
