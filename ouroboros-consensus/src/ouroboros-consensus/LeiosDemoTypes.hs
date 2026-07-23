@@ -980,8 +980,12 @@ leiosMempoolSize = ByteSize32 24_090_112 -- 2 * (leiosEBMaxClosureSize + RB bloc
 leiosEBMaxSize :: ByteSize32
 leiosEBMaxSize = ByteSize32 512_000
 
+-- | Mainnet's 12 MB closure per 20-second round, scaled to the demo's
+-- 5-second cadence: the same closure throughput, and a pool a crowd can
+-- visibly FILL — at 12 MB per round the endorser block drained any
+-- realistic queue before it showed on the dashboard.
 leiosEBMaxClosureSize :: ByteSize32
-leiosEBMaxClosureSize = ByteSize32 12_000_000
+leiosEBMaxClosureSize = ByteSize32 3_000_000
 
 -- * Utilities for prototyping
 
