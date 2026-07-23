@@ -964,8 +964,14 @@ maxTxsPerEb =
   msgOverhead = 1 + 1 -- short list len + small word
   sequenceOverhead = 1 + 2 -- sequence major byte + a length > 255
 
+-- | Minimum slots between a block and the certificate of the endorser
+-- block its PREDECESSOR announced — the gap is measured against the last
+-- block, since every announcing round assumes announcement = previous
+-- block. One slot suffices on the demo devnet (the body travels over
+-- loopback); a real deployment holds several, and an announcement whose
+-- gap never opens is simply superseded and its riders readmitted.
 minCertificationGap :: Word64
-minCertificationGap = 10
+minCertificationGap = 1
 
 leiosMempoolSize :: ByteSize32
 leiosMempoolSize = ByteSize32 24_090_112 -- 2 * (leiosEBMaxClosureSize + RB block size (mainnet = 90112))
