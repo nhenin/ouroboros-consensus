@@ -101,12 +101,12 @@ computeMempoolLaneCapacities cfg st override =
           ebCapacity
           override
 
--- | How many rounds of its own regular block the urgent pool may buffer —
--- two endorser blocks' worth (266 x 90,112 B ~ 24 MB): even a storm's
--- backlog boards within two announcements, and senders are held back only
--- when the pipeline genuinely cannot absorb them that fast.
+-- | How many rounds of its own regular block the urgent pool may buffer
+-- (2220 x 90,112 B ~ 200 MB): deep enough that a storm queues and REPRICES
+-- instead of bouncing at the door; the announced endorser block still drains
+-- it every round, so depth costs wait, not correctness.
 urgentPoolRounds :: Word32
-urgentPoolRounds = 266
+urgentPoolRounds = 2220
 
 stimesMeasure :: Measure txMeasure => Word32 -> txMeasure -> txMeasure
 stimesMeasure count one =
