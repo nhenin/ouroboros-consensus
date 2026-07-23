@@ -112,23 +112,22 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
  where
   protocolVersion = shelleyProtocolVersion $ configBlock fbConfig
 
-  -- A certifying Dijkstra block carries its rb-txs like any other: the
-  -- apply-time resolve PREPENDS them to the certified cargo (see
-  -- 'resolveLeiosBlock'), so wire and apply agree. It used to carry
-  -- none — the old resolve REPLACED the body with the cargo, and any
-  -- payload would have diverged the hashes — which left every other
-  -- block empty once the pipeline settled into announce/certify
-  -- alternation: the express lane idled on certification rounds. The
-  -- one guard: no payload transaction may spend an input the cargo
-  -- spends — a re-anchored sender can resubmit a spend whose twin still
-  -- rides the endorser block, and with the payload applying first the
-  -- cargo would land on spent inputs, an invalid block. The forge
-  -- filters those out; the mempool sheds them at the next sync.
+  -- A certifying Dijkstra block carries no rb-txs for now. The apply-time
+  -- resolve PREPENDS the payload to the certified cargo, so a payload
+  -- would be legal on the wire — but selecting it against the PRE-cargo
+  -- ledger state races the cargo two ways (a payload spend colliding with
+  -- a rider's, and the input-collision filter itself orphaning the
+  -- filtered transaction's children into the next endorser block; both
+  -- seen live as invalid certificate blocks). Carrying a payload here
+  -- needs the selection to run against the POST-cargo state — until
+  -- then, the express lane sits out the certification rounds.
   mkBody :: StrictMaybe LeiosCert -> Set.Set Ledger.TxIn -> SL.BlockBody era
   mkBody mayLeiosCert cargoIns =
     let clearOfCargo tx =
           Set.disjoint cargoIns (tx ^. Core.bodyTxL . Core.inputsTxBodyL)
-        txs = Seq.fromList (filter clearOfCargo (fmap extractTx fbRbTxs))
+        txs = case mayLeiosCert of
+          SJust _ -> Seq.empty
+          SNothing -> Seq.fromList (filter clearOfCargo (fmap extractTx fbRbTxs))
         base = SL.mkBasicBlockBody & SL.txSeqBlockBodyL .~ txs
      in case Typeable.eqT @era @DijkstraEra of
           Just Refl -> base & leiosCertBlockBodyL .~ mayLeiosCert
