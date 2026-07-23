@@ -9,13 +9,15 @@
 module Ouroboros.Consensus.Shelley.Ledger.Forge (forgeShelleyBlock) where
 
 import Cardano.Ledger.BaseTypes (LeiosCert (..), StrictMaybe (..))
-import qualified Cardano.Ledger.Core as Core (TopTx, Tx)
+import Cardano.Ledger.Binary.Decoding (decCBOR, decodeFullAnnotator)
+import qualified Cardano.Ledger.Core as Core (TopTx, Tx, bodyTxL, eraProtVerLow, inputsTxBodyL)
 import qualified Cardano.Ledger.Core as SL
   ( BlockBody
   , hashBlockBody
   , mkBasicBlockBody
   , txSeqBlockBodyL
   )
+import qualified Cardano.Ledger.TxIn as Ledger (TxIn)
 import Cardano.Ledger.Dijkstra.BlockBody (leiosCertBlockBodyL)
 import qualified Cardano.Ledger.Shelley.API as SL (Block (..), extractTx)
 import qualified Cardano.Ledger.Shelley.BlockBody as SL (bBodySize)
@@ -24,7 +26,11 @@ import qualified Cardano.Protocol.TPraos.BHeader as SL
 import Control.Exception
 import Control.Monad (void)
 import Control.Tracer (traceWith)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Sequence.Strict as Seq
+import qualified Data.Set as Set
+import qualified Data.Text as T
 import qualified Data.Typeable as Typeable
 import LeiosDemoDb
   ( leiosDbInsertEbBody
@@ -42,8 +48,9 @@ import LeiosDemoTypes
   , forgeLeiosEb
   , leiosEbBytesSize
   , minCertificationGap
+  , TxHash
   )
-import Lens.Micro ((&), (.~))
+import Lens.Micro ((&), (.~), (^.))
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Ledger.Abstract
@@ -80,11 +87,11 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
   -- previous announcement is ready to be certified — possibly forge a
   -- new EB and announce it on this block's header. Other eras do
   -- neither.
-  (mayEbAnn, mayLeiosCert) <-
+  (mayEbAnn, mayLeiosCert, cargoIns) <-
     case Typeable.eqT @era @DijkstraEra of
       Just Refl -> decideLeios
-      Nothing -> pure (Nothing, SNothing)
-  let body = mkBody mayLeiosCert
+      Nothing -> pure (Nothing, SNothing, Set.empty)
+  let body = mkBody mayLeiosCert cargoIns
       actualBodySize = SL.bBodySize protocolVersion body
   hdr <-
     mkHeader @_ @(ProtoCrypto proto)
@@ -105,17 +112,23 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
  where
   protocolVersion = shelleyProtocolVersion $ configBlock fbConfig
 
-  -- A certifying Dijkstra block carries no rb-txs on the wire: the
-  -- transaction sequence is resolved from the certified EB at apply
-  -- time (see 'resolveLeiosBlock'). This matches the prototype's
-  -- 'BodyCertificate cert Nothing' shape — without it, the wire body
-  -- contains rb-txs that the receiver hashes but the apply-time body
-  -- doesn't, so any subsequent re-hashing would diverge.
-  mkBody :: StrictMaybe LeiosCert -> SL.BlockBody era
-  mkBody mayLeiosCert =
-    let txs = case mayLeiosCert of
-          SJust _ -> Seq.empty
-          SNothing -> Seq.fromList (fmap extractTx fbRbTxs)
+  -- A certifying Dijkstra block carries its rb-txs like any other: the
+  -- apply-time resolve PREPENDS them to the certified cargo (see
+  -- 'resolveLeiosBlock'), so wire and apply agree. It used to carry
+  -- none — the old resolve REPLACED the body with the cargo, and any
+  -- payload would have diverged the hashes — which left every other
+  -- block empty once the pipeline settled into announce/certify
+  -- alternation: the express lane idled on certification rounds. The
+  -- one guard: no payload transaction may spend an input the cargo
+  -- spends — a re-anchored sender can resubmit a spend whose twin still
+  -- rides the endorser block, and with the payload applying first the
+  -- cargo would land on spent inputs, an invalid block. The forge
+  -- filters those out; the mempool sheds them at the next sync.
+  mkBody :: StrictMaybe LeiosCert -> Set.Set Ledger.TxIn -> SL.BlockBody era
+  mkBody mayLeiosCert cargoIns =
+    let clearOfCargo tx =
+          Set.disjoint cargoIns (tx ^. Core.bodyTxL . Core.inputsTxBodyL)
+        txs = Seq.fromList (filter clearOfCargo (fmap extractTx fbRbTxs))
         base = SL.mkBasicBlockBody & SL.txSeqBlockBodyL .~ txs
      in case Typeable.eqT @era @DijkstraEra of
           Just Refl -> base & leiosCertBlockBodyL .~ mayLeiosCert
@@ -136,16 +149,16 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
   -- certificate available in LeiosDb), suppressing this block's own EB
   -- announcement. Otherwise fall back to forging a new EB (when the
   -- mempool has txs for one). Mirrors the prototype's 'decideForgeType'.
-  decideLeios :: m (Maybe EbAnnouncement, StrictMaybe LeiosCert)
+  decideLeios :: m (Maybe EbAnnouncement, StrictMaybe LeiosCert, Set.Set Ledger.TxIn)
   decideLeios = do
     cert <- decideCertify
     case cert of
-      SJust _ -> pure (Nothing, cert)
+      SJust (c, cargoIns) -> pure (Nothing, SJust c, cargoIns)
       SNothing -> do
         ann <- mkAndStoreEb
-        pure (ann, SNothing)
+        pure (ann, SNothing, Set.empty)
 
-  decideCertify :: m (StrictMaybe LeiosCert)
+  decideCertify :: m (StrictMaybe (LeiosCert, Set.Set Ledger.TxIn))
   decideCertify =
     case fbChainDepState >>= protocolStateLeiosInfo (Proxy @proto) of
       Nothing -> pure SNothing
@@ -166,7 +179,7 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
                   MkTraceLeiosKernel $
                     "EB not yet downloaded: " <> show ebPoint
                 pure SNothing
-              Just _ -> do
+              Just closure -> do
                 mCert <- leiosDbQueryCertificateByPoint fbLeiosDb ebPoint
                 case mCert of
                   Nothing -> do
@@ -180,7 +193,23 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
                         { atSlot = fbCurrentSlotNo
                         , certifiedPoint = cert.leiosCertificateEbPoint
                         }
-                    pure (SJust LeiosCert)
+                    pure (SJust (LeiosCert, cargoSpentInputs closure))
+
+  -- Every input the certified cargo spends, for the payload guard in
+  -- 'mkBody'. The closure is already local (it gets decoded again at
+  -- apply time); a certification round pays one extra decode.
+  cargoSpentInputs :: [(TxHash, BS.ByteString)] -> Set.Set Ledger.TxIn
+  cargoSpentInputs closure =
+    Set.unions
+      [ cargoTx bytes ^. Core.bodyTxL . Core.inputsTxBodyL
+      | (_, bytes) <- closure
+      ]
+
+  cargoTx :: BS.ByteString -> Core.Tx Core.TopTx era
+  cargoTx bytes =
+    case decodeFullAnnotator (Core.eraProtVerLow @era) (T.pack "Leios cargo tx") decCBOR (BL.fromStrict bytes) of
+      Left err -> error $ "Certified cargo failed to deserialise: " <> show err
+      Right tx -> tx
 
   -- Produce an EB from fbEbTxs, store it into fbLeiosDb, and return the
   -- announcement to embed in the header. An honest forger only emits an
