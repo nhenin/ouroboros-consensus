@@ -112,15 +112,10 @@ forgeShelleyBlock hotKey cbl ForgeBlockArgs{..} = do
  where
   protocolVersion = shelleyProtocolVersion $ configBlock fbConfig
 
-  -- A certifying Dijkstra block carries no rb-txs for now. The apply-time
-  -- resolve PREPENDS the payload to the certified cargo, so a payload
-  -- would be legal on the wire — but selecting it against the PRE-cargo
-  -- ledger state races the cargo two ways (a payload spend colliding with
-  -- a rider's, and the input-collision filter itself orphaning the
-  -- filtered transaction's children into the next endorser block; both
-  -- seen live as invalid certificate blocks). Carrying a payload here
-  -- needs the selection to run against the POST-cargo state — until
-  -- then, the express lane sits out the certification rounds.
+  -- CIP-0164 chain inclusion: a ranking block carries either the certificate
+  -- for the previously announced EB or a transaction list, never both.
+  -- Certification rounds therefore apply the certified cargo without an RB
+  -- transaction payload.
   mkBody :: StrictMaybe LeiosCert -> Set.Set Ledger.TxIn -> SL.BlockBody era
   mkBody mayLeiosCert cargoIns =
     let clearOfCargo tx =

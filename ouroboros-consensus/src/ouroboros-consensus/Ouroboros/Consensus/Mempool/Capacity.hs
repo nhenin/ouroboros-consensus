@@ -83,13 +83,11 @@ computeMempoolLaneCapacities cfg st override =
   )
  where
   -- The lanes buffer for different promises, so their pools are sized
-  -- differently. The URGENT pool is sized to about ONE endorser block of
-  -- its own regular blocks: since the lanes' FIFO merge, the announced
-  -- endorser block drains the whole urgent pool every round, so the wait
-  -- bound comes from the announcement cadence, not the pool depth — and a
-  -- pool one EB deep is exactly what a single announcement can clear.
-  -- The capacity override (the operator's knob) sizes only the PATIENT
-  -- pool, which legitimately buffers many endorser blocks.
+  -- independently. The urgent pool holds about ten demo endorser-block
+  -- budgets: urgent overflow can ride in an EB, so this matches ten rounds of
+  -- effective service rather than hundreds of the much smaller ranking blocks.
+  -- The capacity override (the operator's knob) sizes only the patient pool;
+  -- the demo config sets that lane to the same 30 MB admission budget.
   urgentCapacity =
     stimesMeasure urgentPoolRounds (blockCapacityTxMeasure cfg st)
 
@@ -101,12 +99,11 @@ computeMempoolLaneCapacities cfg st override =
           ebCapacity
           override
 
--- | How many rounds of its own regular block the urgent pool may buffer
--- (2220 x 90,112 B ~ 200 MB): deep enough that a storm queues and REPRICES
--- instead of bouncing at the door; the announced endorser block still drains
--- it every round, so depth costs wait, not correctness.
+-- | How many effective regular-block transaction budgets make at least 30 MB.
+-- On this devnet the post-overhead budget is 89,088 B, so 337 rounds yield
+-- 30,022,656 B, matching ten 3 MB service rounds.
 urgentPoolRounds :: Word32
-urgentPoolRounds = 2220
+urgentPoolRounds = 337
 
 stimesMeasure :: Measure txMeasure => Word32 -> txMeasure -> txMeasure
 stimesMeasure count one =
