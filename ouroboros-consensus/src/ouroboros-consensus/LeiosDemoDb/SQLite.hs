@@ -550,7 +550,7 @@ sql_init_missing_tx_count =
   \    SELECT COUNT(*) FROM ebTxs e\n\
   \    LEFT JOIN txs t ON e.txHashBytes = t.txHashBytes\n\
   \    WHERE e.ebHashBytes = ? AND t.txHashBytes IS NULL\n\
-  \) WHERE ebHashBytes = ? AND ebSlot = ?\n\
+  \) WHERE ebHashBytes = ? AND ebSlot = ? AND missingTxCount IS NULL\n\
   \"
 
 sql_insert_memTxPoints :: String

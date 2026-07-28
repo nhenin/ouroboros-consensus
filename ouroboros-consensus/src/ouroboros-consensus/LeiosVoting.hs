@@ -77,6 +77,8 @@ runLeiosVoting tracer chainDB leiosDB voteState = \case
                 Added weight -> do
                   traceWith tracer TraceLeiosVoted{vote, weight}
                   traceWith tracer TraceLeiosVoteAcquired{vote}
+                AlreadyKnown ->
+                  pure ()
                 err ->
                   error $ "runLeiosVoting: unexpected error on addVote: " <> show err
  where

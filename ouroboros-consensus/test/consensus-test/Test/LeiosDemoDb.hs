@@ -136,6 +136,8 @@ mkTestGroups impl =
       , testCase "no re-notification of completed EBs" $ withFreshDb impl test_noReNotifyCompletedEbs
       , testCase "no re-notification when re-inserting an EB's own tx" $
           withFreshDb impl test_noReNotifyOnRelatedTxReinsert
+      , testCase "no re-notification when re-inserting a completed EB body" $
+          withFreshDb impl test_noReNotifyOnCompletedBodyReinsert
       , testCase "same EB hash at multiple slots notifies each completion" $
           withFreshDb impl test_multipleSlotsSameHash
       ]
@@ -646,6 +648,35 @@ test_noReNotifyOnRelatedTxReinsert db = do
             assertFailure
               "completed EB should not be re-notified on re-insert of its own tx"
       [] -> assertFailure "test EB has no txs"
+
+-- | Re-downloading a completed EB body must not reset its notification state.
+-- A later unrelated transaction used to make the SQLite backend emit the
+-- completed point again, causing the local voter to see 'AlreadyKnown'.
+test_noReNotifyOnCompletedBodyReinsert :: LeiosDbHandle IO -> IO ()
+test_noReNotifyOnCompletedBodyReinsert db = do
+  chan <- subscribeEbNotifications db
+  let point = mkTestPoint (SlotNo 1) 1
+      eb = mkTestEb 2
+      ebTxList = V.toList (leiosEbTxs eb)
+      txsToInsert = [(txHash, maxTxBytesZero) | (txHash, _) <- ebTxList]
+  withLeiosDb db $ \con -> do
+    leiosDbInsertEbPoint con point (leiosEbBytesSize eb)
+    leiosDbInsertEbBody con point eb
+    _ <- atomically $ readTChan chan
+    _ <- leiosDbInsertTxs con txsToInsert
+    _ <- atomically $ readTChan chan
+
+    leiosDbInsertEbBody con point eb
+    acquiredEb <- atomically $ tryReadTChan chan
+    case acquiredEb of
+      Just (AcquiredEb p _) -> p @?= point
+      _ -> assertFailure "expected the repeated AcquiredEb notification"
+
+    _ <- leiosDbInsertTxs con [(mkTestTxHash 99, maxTxBytesZero)]
+    maybeNotif <- atomically $ tryReadTChan chan
+    case maybeNotif of
+      Nothing -> pure ()
+      Just _ -> assertFailure "completed EB body reinsert should not repeat AcquiredEbTxs"
 
 -- | The same EB content can be forged at multiple slots; the DB must
 -- track each 'LeiosPoint' independently and emit one 'AcquiredEbTxs'
