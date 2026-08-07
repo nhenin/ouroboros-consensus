@@ -21,6 +21,7 @@ import Cardano.Ledger.Api
   , TxOut
   , addrTxOutL
   , bodyTxL
+  , coinTxOutL
   , eraProtVerLow
   , inputsTxBodyL
   , mkBasicTx
@@ -34,8 +35,10 @@ import Cardano.Ledger.Api.Transition (mkLatestTransitionConfig)
 import Cardano.Ledger.Api.Tx.In (TxIn (..))
 import Cardano.Ledger.BaseTypes (ProtVer (..), StrictMaybe (..), TxIx (..), knownNonZeroBounded)
 import qualified Cardano.Ledger.Block as SL
-import Cardano.Ledger.Core (TopTx, sizeTxF, txSeqBlockBodyL)
+import Cardano.Ledger.Coin (Coin (..))
+import Cardano.Ledger.Core (TopTx, feeTxBodyL, sizeTxF, txSeqBlockBodyL)
 import Cardano.Ledger.Dijkstra.BlockBody (leiosCertBlockBodyL)
+import Cardano.Ledger.Val (inject, (<->))
 import Cardano.Protocol.Crypto (StandardCrypto)
 import Cardano.Protocol.TPraos.OCert (KESPeriod (..))
 import Cardano.Slotting.Time (SlotLength, slotLengthFromSec)
@@ -61,9 +64,10 @@ import LeiosDemoTypes
   , LeiosVote (..)
   , TraceLeiosKernel (..)
   , hashLeiosEb
+  , leiosEbTxs
   , minCertificationGap
   )
-import Lens.Micro ((%~), (^.))
+import Lens.Micro ((%~), (.~), (^.))
 import Ouroboros.Consensus.Block (SlotNo (..), blockSlot)
 import Ouroboros.Consensus.Cardano
   ( CardanoBlock
@@ -87,7 +91,6 @@ import Ouroboros.Consensus.Ledger.Extended
   , ExtLedgerState (..)
   , ledgerState
   )
-import Ouroboros.Consensus.Ledger.SupportsMempool (extractTxs)
 import Ouroboros.Consensus.Ledger.Tables.MapKind (EmptyMK, ValuesMK)
 import Ouroboros.Consensus.Ledger.Tables.Utils (applyDiffs, forgetLedgerTables)
 import Ouroboros.Consensus.Mempool (TraceEventMempool (..))
@@ -206,8 +209,6 @@ prop_leios seed =
 
   forgedBlocks = foldMap nodeOutputForges testOutput.testOutputNodes
 
-  includedTxCounts = length . extractTxs <$> forgedBlocks
-
   leiosTraces = [ev | FromNode _ (FromLeios ev) <- traces]
 
   forgedPoints = Map.keysSet forgedEBs
@@ -215,6 +216,8 @@ prop_leios seed =
   forgedEBs = Map.fromList . flip mapMaybe leiosTraces $ \case
     TraceLeiosBlockForged{slot, eb} -> Just (MkLeiosPoint slot (hashLeiosEb eb), eb)
     _ -> Nothing
+
+  ebTxCounts = length . toList . leiosEbTxs <$> forgedEBs
 
   acquiredPoints = Set.fromList . flip mapMaybe leiosTraces $ \case
     TraceLeiosBlockTxsAcquired point -> Just point
@@ -259,7 +262,7 @@ prop_leios seed =
     _ -> Nothing
 
   mempoolRejectedTxs = flip mapMaybe mempoolTraces $ \case
-    TraceMempoolRejectedTx tx _ _ _ -> Just tx
+    TraceMempoolRejectedTx tx err _ _ -> Just (tx, err)
     _ -> Nothing
 
   nodeChains = Chain.toOldestFirst . nodeOutputFinalChain <$> testOutput.testOutputNodes
@@ -289,7 +292,7 @@ prop_leios seed =
                  ("certifying block payload sizes: " <> show certifyingBlockPayloadCounts)
            )
 
-  throughput = fromIntegral (sum includedTxCounts) / fromIntegral numSlots :: Double
+  throughput = fromIntegral (sum ebTxCounts) / fromIntegral numSlots :: Double
 
   -- Pick any node — all nodes should converge to the same chain.
   someNode = snd . Map.findMin $ testOutput.testOutputNodes
@@ -301,9 +304,9 @@ prop_leios seed =
           & prettyCounterexampleList "all traces" 120 (show <$> traces)
       , not (null forgedBlocks)
           & counterexample "no praos blocks were forged"
-      , any (> 0) includedTxCounts
-          & counterexample "all forged blocks were empty (no transactions)"
-          & prettyCounterexampleMap "txs per active slot" 120 includedTxCounts
+      , any (> 0) ebTxCounts
+          & counterexample "all forged Endorser Blocks were empty"
+          & prettyCounterexampleMap "transactions per Endorser Block" 120 ebTxCounts
       , not (null forgedEBs)
           & counterexample "no endorser blocks were forged"
           & prettyCounterexampleMap "forged leios EBs" 120 forgedEBs
@@ -315,6 +318,7 @@ prop_leios seed =
       ]
       & counterexample ("mempool total added: " <> show (length mempoolAddedTxs))
       & counterexample ("mempool total rejected: " <> show (length mempoolRejectedTxs))
+      & prettyCounterexampleList "mempool rejection samples" 500 (take 10 mempoolRejectedTxs)
       & tabulate "Praos blocks forged" [show $ length forgedBlocks]
       & tabulate "Leios blocks forged" [show $ length forgedEBs]
       & tabulate "Certifying blocks" [show $ length certifyingBlocks]
@@ -671,10 +675,12 @@ infiniteRespendTxs ::
 infiniteRespendTxs coreNode pparams utxo =
   case Map.toList myUtxo of
     [] -> []
-    (txIn, txOut) : _ ->
-      let tx = respendTx txIn txOut
-          utxo' = Map.delete txIn utxo <> utxoOfTx tx
-       in tx : infiniteRespendTxs coreNode pparams utxo'
+    (txIn, txOut) : _
+      | txOut ^. coinTxOutL <= bid -> []
+      | otherwise ->
+          let tx = respendTx txIn txOut
+              utxo' = Map.delete txIn utxo <> utxoOfTx tx
+           in tx : infiniteRespendTxs coreNode pparams utxo'
  where
   myUtxo = Map.filter (ownedBy paymentSK) utxo
 
@@ -687,10 +693,15 @@ infiniteRespendTxs coreNode pparams utxo =
     force $
       mkBasicTx mkBasicTxBody
         & bodyTxL . inputsTxBodyL %~ Set.insert txIn
-        & bodyTxL . outputsTxBodyL %~ (|> mkBasicTxOut (txOut ^. addrTxOutL) (txOut ^. valueTxOutL))
-        -- NOTE: Fees are zero in thread net
-        -- & bodyTxL . feeTxBodyL .~ feeCoin
+        & bodyTxL . outputsTxBodyL
+          %~ (|> mkBasicTxOut (txOut ^. addrTxOutL) (txOut ^. valueTxOutL <-> inject bid))
+        & bodyTxL . feeTxBodyL .~ bid
         & signTx paymentSK
+
+  -- Keep the fixture above both dynamic quotes throughout the short test run.
+  -- The corresponding value is removed from the respent output so that the
+  -- transaction remains balanced.
+  bid = Coin 20_000
 
   ownedBy sk txOut = case txOut ^. addrTxOutL of
     Addr _ cred _ -> cred == mkCredential sk

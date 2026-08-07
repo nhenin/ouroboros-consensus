@@ -23,6 +23,7 @@ import qualified Cardano.KESAgent.KES.Crypto as Agent
 import qualified Cardano.KESAgent.Processes.ServiceClient as Agent
 import qualified Cardano.KESAgent.Protocols.VersionedProtocol as Agent
 import Cardano.Ledger.BaseTypes (Seed)
+import Cardano.Ledger.DynamicPricing.State (PricingState)
 import qualified Cardano.Ledger.Shelley.API as SL
 import qualified Cardano.Ledger.Shelley.Core as Core
 import Cardano.Ledger.Shelley.LedgerState (StashedAVVMAddresses)
@@ -88,6 +89,7 @@ type CanMock proto era =
   , Arbitrary (StashedAVVMAddresses era)
   , Arbitrary (Core.GovState era)
   , Arbitrary (SL.CertState era)
+  , Arbitrary (PricingState era)
   , Arbitrary (Core.BlockBody era)
   )
 

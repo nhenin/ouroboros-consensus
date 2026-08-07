@@ -33,6 +33,7 @@ packages:
   ../cardano-ledger/eras/dijkstra/impl
   ../cardano-ledger/eras/mary/impl
   ../cardano-ledger/eras/shelley/impl
+  ../cardano-ledger/eras/shelley/test-suite
   ../cardano-ledger/libs/cardano-data
   ../cardano-ledger/libs/cardano-ledger-api
   ../cardano-ledger/libs/cardano-ledger-binary
