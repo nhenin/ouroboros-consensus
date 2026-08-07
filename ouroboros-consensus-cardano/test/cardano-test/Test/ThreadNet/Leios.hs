@@ -184,6 +184,7 @@ prop_leios :: Seed -> Property
 prop_leios seed =
   conjoin
     [ blocksProduced
+    , certifyingBlocksArePayloadFree
     , ebCertificateInclusion
     , cumulativeTxBytes
     , propConsistentChains
@@ -271,6 +272,22 @@ prop_leios seed =
       , let SL.Block _ body = shelleyBlockRaw dijkstraBlk
       , SJust _ <- [body ^. leiosCertBlockBodyL]
       ]
+
+  certifyingBlockPayloadCounts =
+    [ length (toList (body ^. txSeqBlockBodyL))
+    | BlockDijkstra dijkstraBlk <- concat nodeChains
+    , let SL.Block _ body = shelleyBlockRaw dijkstraBlk
+    , SJust _ <- [body ^. leiosCertBlockBodyL]
+    ]
+
+  certifyingBlocksArePayloadFree =
+    ( not (null certifyingBlockPayloadCounts)
+        & counterexample "no certifying blocks — payload-free check is vacuous"
+    )
+      .&&. ( all (== 0) certifyingBlockPayloadCounts
+               & counterexample
+                 ("certifying block payload sizes: " <> show certifyingBlockPayloadCounts)
+           )
 
   throughput = fromIntegral (sum includedTxCounts) / fromIntegral numSlots :: Double
 

@@ -288,28 +288,11 @@ selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement ridersEnabled MempoolLa
   (urgentRbTickets, urgentRest, urgentRbSize) =
     takeTicketsWithin rbLimit Measure.zero urgentWaiting
 
-  -- The express reserve: one regular block's worth of the urgent remainder
-  -- stays OUT of the endorser block, so the next ranking block is never
-  -- empty while urgent traffic waits. The reserve is the NEWEST slice of
-  -- the remainder, never the oldest: tickets are per-node arrival order,
-  -- so a withheld OLD transaction may be the parent of a rider already in
-  -- the endorser block — and the certificate would apply children whose
-  -- parent no later block is guaranteed to carry (seen live: an invalid
-  -- certificate block, a wedged chain). Holding the newest keeps the
-  -- endorser block a dependency-closed prefix: every parent of a rider is
-  -- on chain, in this ranking block, or earlier in the same endorser
-  -- block. (A selection-policy choice, not a ledger rule: the simulator's
-  -- recommended construction merges the whole remainder — flagged for
-  -- review.)
-  (_urgentHeldForNextBlock, overflowNewestFirst, _reserveSize) =
-    takeTicketsWithin rbLimit Measure.zero (reverse urgentRest)
-  urgentOverflow = reverse overflowNewestFirst
-
   -- True arrival order across both lanes: tickets come from one global
   -- counter, and both inputs are ticket-ascending, so the sort is a cheap
   -- two-run merge.
   ebCandidates
-    | ridersEnabled = sortOn txTicketNo (urgentOverflow <> optimisticWaiting)
+    | ridersEnabled = sortOn txTicketNo (urgentRest <> optimisticWaiting)
     | otherwise = optimisticWaiting
 
   (ebTickets, ebSize) =
@@ -320,7 +303,7 @@ selectForForge rbLimit mayEbLimit rbsSinceEbAnnouncement ridersEnabled MempoolLa
               takeTicketsWithin ebLimit Measure.zero ebCandidates
          in (taken, size)
 
-  urgentRestTicketNos = Set.fromList (map txTicketNo urgentOverflow)
+  urgentRestTicketNos = Set.fromList (map txTicketNo urgentRest)
   ebUrgentCount =
     length (filter ((`Set.member` urgentRestTicketNos) . txTicketNo) ebTickets)
 
